@@ -28,6 +28,7 @@
 #include <math.h>
 
 #include "direct_audio.h"
+#include "web_ui.h"
 
 extern int IOBluetoothPreferenceSetDiscoverableState(int state);
 extern int IOBluetoothPreferenceGetDiscoverableState(void);
@@ -569,12 +570,32 @@ static inline double biquad_step(Biquad *q, int ch, double x) {
     return y;
 }
 
+static void mini_eq_set_preset(MiniSpeakerEQ *eq, const char *preset) {
+    if (!preset || strcmp(preset, "mini") == 0) {
+        eq->enabled = 1;
+        biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 125.0, 0.707);
+        biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 210.0, 1.1, 2.5);
+        biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1100.0, 1.2, -2.5);
+        biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 6000.0, 0.7, 2.0);
+    } else if (strcmp(preset, "warm") == 0) {
+        eq->enabled = 1;
+        biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 100.0, 0.707);
+        biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 190.0, 1.0, 4.0);
+        biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1200.0, 1.2, -1.5);
+        biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 6000.0, 0.7, 0.5);
+    } else if (strcmp(preset, "vocal") == 0) {
+        eq->enabled = 1;
+        biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 150.0, 0.707);
+        biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 250.0, 1.0, 0.5);
+        biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 2500.0, 1.1, 2.5);
+        biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 6000.0, 0.7, 2.5);
+    } else {
+        eq->enabled = 0; // "flat"
+    }
+}
+
 static void mini_eq_init(MiniSpeakerEQ *eq, int enabled) {
-    eq->enabled = enabled;
-    biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 125.0, 0.707);
-    biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 210.0, 1.1, 2.5);
-    biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1100.0, 1.2, -2.5);
-    biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 6000.0, 0.7, 2.0);
+    mini_eq_set_preset(eq, enabled ? "mini" : "flat");
 }
 
 static inline int16_t soft_limit_s16(double x) {
@@ -678,7 +699,7 @@ static int decoder_init(AudioDecoder *d, int seid, int eq_enabled) {
     return 0;
 }
 
-static void decoder_emit_frames(AudioDecoder *d, PcmFifoWriter *writerR, PcmFifoWriter *writerL, DirectStereoOutput *directOut) {
+static void decoder_emit_frames(AudioDecoder *d, PcmFifoWriter *writerR, PcmFifoWriter *writerL, DirectStereoOutput *directOut, WebUiServer *webUi) {
     while (avcodec_receive_frame(d->dec_ctx, d->frame) == 0) {
         int in_rate = d->frame->sample_rate;
         int in_fmt  = d->frame->format;
@@ -698,6 +719,11 @@ static void decoder_emit_frames(AudioDecoder *d, PcmFifoWriter *writerR, PcmFifo
             d->swr_in_rate = in_rate;
             d->swr_in_fmt  = in_fmt;
             d->swr_in_ch   = in_ch;
+            if (webUi && webUi->running) {
+                pthread_mutex_lock(&webUi->state.mu);
+                webUi->state.in_sample_rate = in_rate;
+                pthread_mutex_unlock(&webUi->state.mu);
+            }
             logmsg(@"Audio stream active: %d Hz, %d ch -> 48000 Hz stereo S16LE (%s)",
                    in_rate, in_ch,
                    directOut ? (directOut->stereo_split ? "Direct CoreAudio+UDP True L/R Stereo" : "Direct CoreAudio+UDP Combined")
@@ -720,6 +746,11 @@ static void decoder_emit_frames(AudioDecoder *d, PcmFifoWriter *writerR, PcmFifo
             int16_t *pcm = (int16_t *)d->out_buf;
             mini_eq_process(&d->eq, pcm, out_samples);
             size_t nbytes = (size_t)out_samples * OUT_CHANNELS * 2;
+
+            if (webUi && webUi->running) {
+                double gain = directOut ? directOut->cur_gain : 1.0;
+                web_ui_feed_pcm(webUi, pcm, out_samples, gain);
+            }
 
             if (directOut) {
                 direct_stereo_push(directOut, pcm, out_samples);
@@ -746,6 +777,18 @@ static void decoder_emit_frames(AudioDecoder *d, PcmFifoWriter *writerR, PcmFifo
 
             d->decoded_frames++;
             d->decoded_bytes += nbytes;
+            if (webUi && webUi->running) {
+                pthread_mutex_lock(&webUi->state.mu);
+                webUi->state.decoded_frames = d->decoded_frames;
+                if (directOut) {
+                    webUi->state.buf_fill_ms = directOut->localR.ewma_fill * 1000.0 / DIRECT_SAMPLE_RATE;
+                    webUi->state.buf_target_ms = directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+                    webUi->state.pll_rate = directOut->localR.rate;
+                    webUi->state.underruns = directOut->localR.underruns;
+                    webUi->state.udp_pkts = directOut->udp_pkts_sent;
+                }
+                pthread_mutex_unlock(&webUi->state.mu);
+            }
             if (d->decoded_frames == 1 || (d->decoded_frames % 500) == 0) {
                 if (directOut) {
                     logmsg(@"Streaming direct audio: %llu frames (%.1f KB) | R fill=%.1f/%.1f ms rate=%.6f underruns=%llu | L udp=%llu pkts",
@@ -764,7 +807,7 @@ static void decoder_emit_frames(AudioDecoder *d, PcmFifoWriter *writerR, PcmFifo
     }
 }
 
-static void decoder_feed_rtp(AudioDecoder *d, const uint8_t *rtp, size_t rtp_len, PcmFifoWriter *writerR, PcmFifoWriter *writerL, DirectStereoOutput *directOut) {
+static void decoder_feed_rtp(AudioDecoder *d, const uint8_t *rtp, size_t rtp_len, PcmFifoWriter *writerR, PcmFifoWriter *writerL, DirectStereoOutput *directOut, WebUiServer *webUi) {
     if (!d->dec_ctx || rtp_len < 13) return;
 
     uint8_t v = (rtp[0] >> 6) & 0x03;
@@ -813,7 +856,7 @@ static void decoder_feed_rtp(AudioDecoder *d, const uint8_t *rtp, size_t rtp_len
                     if (av_new_packet(d->pkt, parsed_size) == 0) {
                         memcpy(d->pkt->data, parsed_data, (size_t)parsed_size);
                         if (avcodec_send_packet(d->dec_ctx, d->pkt) == 0) {
-                            decoder_emit_frames(d, writerR, writerL, directOut);
+                            decoder_emit_frames(d, writerR, writerL, directOut, webUi);
                         }
                     }
                 }
@@ -823,7 +866,7 @@ static void decoder_feed_rtp(AudioDecoder *d, const uint8_t *rtp, size_t rtp_len
             if (av_new_packet(d->pkt, (int)sbc_len) == 0) {
                 memcpy(d->pkt->data, sbc_data, sbc_len);
                 if (avcodec_send_packet(d->dec_ctx, d->pkt) == 0) {
-                    decoder_emit_frames(d, writerR, writerL, directOut);
+                    decoder_emit_frames(d, writerR, writerL, directOut, webUi);
                 }
             }
         }
@@ -836,7 +879,7 @@ static void decoder_feed_rtp(AudioDecoder *d, const uint8_t *rtp, size_t rtp_len
             d->pkt->data[2] = (uint8_t)(payload_len & 0xFF);
             memcpy(d->pkt->data + 3, payload, payload_len);
             if (avcodec_send_packet(d->dec_ctx, d->pkt) == 0) {
-                decoder_emit_frames(d, writerR, writerL, directOut);
+                decoder_emit_frames(d, writerR, writerL, directOut, webUi);
             }
         }
     }
@@ -1041,6 +1084,11 @@ static NSDictionary *sdpUint(int size, int value) {
 @property (nonatomic, assign) uint8_t avrcpVolume; // 0..127
 @property (nonatomic, assign) BOOL avrcpVolNotifyPending;
 @property (nonatomic, assign) uint8_t avrcpVolNotifyTx;
+@property (nonatomic, assign) uint8_t avrcpCtrlTx;
+@property (nonatomic, strong) NSMutableData *avrcpElemReasm;
+@property (nonatomic, assign) int avrcpPlayStatus; // 0=stopped, 1=playing, 2=paused
+@property (nonatomic, strong) NSString *eqPresetName;
+@property (nonatomic, assign) WebUiServer *webUi;
 @property (nonatomic, strong) NSMutableData *sigReasmBuf;
 @property (nonatomic, assign) int activeSeid;
 @property (nonatomic, assign) uint8_t intSeid;
@@ -1078,14 +1126,17 @@ static A2DPSink *g_sink = nil;
         _avdtpQueue = dispatch_queue_create("bt.a2dp.sink", DISPATCH_QUEUE_SERIAL);
         _sockets = [NSMutableArray array];
         _sigReasmBuf = [NSMutableData data];
+        _avrcpElemReasm = [NSMutableData data];
         _writer = writer;
         _writerL = writerL;
         _directOut = directOut;
         _snapStreamId = snapStream;
         _sbcOnly = sbcOnly;
         _eqEnabled = eqEnabled;
+        _eqPresetName = eqEnabled ? @"mini" : @"flat";
         _activeSeid = 0;
         _avrcpVolume = 64; // ~50% initial reported to AVRCP
+        _avrcpPlayStatus = 0;
         memset(&_decoder, 0, sizeof(_decoder));
     }
     return self;
@@ -1125,6 +1176,18 @@ static A2DPSink *g_sink = nil;
     if (sock == self.avrcpSock) {
         self.avrcpSock = nil;
         self.avrcpVolNotifyPending = NO;
+        self.avrcpPlayStatus = 0;
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            self.webUi->state.avrcp_connected = 0;
+            self.webUi->state.play_status = 0;
+            self.webUi->state.title[0] = '\0';
+            self.webUi->state.artist[0] = '\0';
+            self.webUi->state.album[0] = '\0';
+            self.webUi->state.track_pos_ms = 0;
+            self.webUi->state.track_dur_ms = 0;
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
         logmsg(@"  -> AVRCP channel cid=0x%04x closed", sock.cid);
     }
     if (sock == self.mediaSock) {
@@ -1132,6 +1195,11 @@ static A2DPSink *g_sink = nil;
         self.streaming = NO;
         self.streamOpen = NO;
         [self disconnectOutputs];
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            self.webUi->state.streaming = 0;
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
         logmsg(@"  -> Media channel cid=0x%04x closed; stopped streaming", sock.cid);
     }
     if (sock == self.sigSock) {
@@ -1148,6 +1216,14 @@ static A2DPSink *g_sink = nil;
             direct_stereo_reset_gain(self.directOut);
         } else if (self.snapStreamId.length > 0) {
             switch_snapcast_to_stream(@"Minis");
+        }
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            self.webUi->state.connected = 0;
+            self.webUi->state.streaming = 0;
+            strncpy(self.webUi->state.codec, "Idle", sizeof(self.webUi->state.codec) - 1);
+            self.webUi->state.volume_pct = 100;
+            pthread_mutex_unlock(&self.webUi->state.mu);
         }
         logmsg(@"  -> Signaling channel cid=0x%04x closed; session reset", sock.cid);
     }
@@ -1182,7 +1258,22 @@ static A2DPSink *g_sink = nil;
             sock.isMedia = NO;
             self.avrcpSock = sock;
             self.avrcpVolNotifyPending = NO;
+            if (self.webUi && self.webUi->running) {
+                pthread_mutex_lock(&self.webUi->state.mu);
+                self.webUi->state.avrcp_connected = 1;
+                pthread_mutex_unlock(&self.webUi->state.mu);
+            }
             logmsg(@"  -> Assigned cid=0x%04x (fd=%d) as AVRCP CONTROL channel (PSM 0x0017)", cid, fd);
+            // After a short delay for peer setup, subscribe to Now Playing & Play Status updates
+            __weak typeof(self) weakAvrcp = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), self.avdtpQueue, ^{
+                __strong typeof(weakAvrcp) s = weakAvrcp;
+                if (!s || !s.avrcpSock) return;
+                [s sendAvrcpRegisterNotification:0x01]; // EVENT_PLAYBACK_STATUS_CHANGED
+                [s sendAvrcpRegisterNotification:0x02]; // EVENT_TRACK_CHANGED
+                [s sendAvrcpGetElementAttributes];
+                [s sendAvrcpGetPlayStatus];
+            });
         } else if (!self.sigSock || !self.streamOpen) {
             if (self.sigSock) {
                 logmsg(@"  -> Closing stale signaling channel cid=0x%04x before accepting new one", self.sigSock.cid);
@@ -1190,6 +1281,11 @@ static A2DPSink *g_sink = nil;
             }
             sock.isMedia = NO;
             self.sigSock = sock;
+            if (self.webUi && self.webUi->running) {
+                pthread_mutex_lock(&self.webUi->state.mu);
+                self.webUi->state.connected = 1;
+                pthread_mutex_unlock(&self.webUi->state.mu);
+            }
             logmsg(@"  -> Assigned cid=0x%04x (fd=%d) as AVDTP SIGNALING channel", cid, fd);
         } else {
             sock.isMedia = YES;
@@ -1289,12 +1385,26 @@ static A2DPSink *g_sink = nil;
 
         size_t pktLen = nextPos - pos;
         self.mediaPktCount++;
+        if (self.webUi && self.webUi->running) {
+            uint64_t now = web_now_ms();
+            pthread_mutex_lock(&self.webUi->state.mu);
+            self.webUi->state.rtp_packets = self.mediaPktCount;
+            if (self.webUi->state.rtp_window_ms == 0) self.webUi->state.rtp_window_ms = now;
+            self.webUi->state.rtp_bytes_window += (pktLen > 12 ? pktLen - 12 : 0);
+            uint64_t dt = now - self.webUi->state.rtp_window_ms;
+            if (dt >= 500) {
+                self.webUi->state.bitrate_kbps = (double)self.webUi->state.rtp_bytes_window * 8.0 / (double)dt;
+                self.webUi->state.rtp_bytes_window = 0;
+                self.webUi->state.rtp_window_ms = now;
+            }
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
         if (self.mediaPktCount == 1) {
             NSMutableString *hex = [NSMutableString string];
             for (size_t i = 0; i < pktLen && i < 24; i++) [hex appendFormat:@"%02x ", buf[pos + i]];
             logmsg(@"FIRST MEDIA RTP PKT (%zu B): %@", pktLen, hex);
         }
-        decoder_feed_rtp(&_decoder, buf + pos, pktLen, self.writer, self.writerL, self.directOut);
+        decoder_feed_rtp(&_decoder, buf + pos, pktLen, self.writer, self.writerL, self.directOut, self.webUi);
         self.rtpExpectedSeq = nextSeq;
         pos = nextPos;
     }
@@ -1311,6 +1421,293 @@ static A2DPSink *g_sink = nil;
     }
 }
 
+- (uint8_t)nextAvrcpTx {
+    self.avrcpCtrlTx = (uint8_t)((self.avrcpCtrlTx + 1) & 0x0F);
+    return self.avrcpCtrlTx;
+}
+
+- (void)sendAvrcpPassThrough:(uint8_t)opId {
+    if (!self.avrcpSock || self.avrcpSock.fd < 0) return;
+    uint8_t tx1 = [self nextAvrcpTx];
+    uint8_t press[8] = {
+        (uint8_t)(tx1 << 4), 0x11, 0x0E, // AVCTP SINGLE COMMAND PID=0x110E
+        0x00, 0x48, 0x7C,                // AV/C CONTROL, Panel 0, PASS_THROUGH
+        (uint8_t)(opId & 0x7F), 0x00     // state=0 (pressed), data_len=0
+    };
+    logmsg(@"AVRCP CTRL TX PASS_THROUGH press op=0x%02x", opId & 0x7F);
+    [self sendAvrcp:press length:sizeof(press)];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 55 * NSEC_PER_MSEC), self.avdtpQueue, ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.avrcpSock || s.avrcpSock.fd < 0) return;
+        uint8_t tx2 = [s nextAvrcpTx];
+        uint8_t release[8] = {
+            (uint8_t)(tx2 << 4), 0x11, 0x0E,
+            0x00, 0x48, 0x7C,
+            (uint8_t)((opId & 0x7F) | 0x80), 0x00 // state=1 (released)
+        };
+        [s sendAvrcp:release length:sizeof(release)];
+    });
+}
+
+- (void)sendAvrcpGetElementAttributes {
+    if (!self.avrcpSock || self.avrcpSock.fd < 0) return;
+    uint8_t tx = [self nextAvrcpTx];
+    // Request Title (1), Artist (2), Album (3), Playing Time ms (7)
+    uint8_t cmd[38] = {
+        (uint8_t)(tx << 4), 0x11, 0x0E,
+        0x01, 0x48, 0x00,                // STATUS, Panel 0, VENDOR_DEPENDENT
+        0x00, 0x19, 0x58,                // Bluetooth SIG OUI
+        0x20, 0x00, 0x00, 0x19,          // PDU=GET_ELEMENT_ATTRIBUTES, SINGLE, len=25
+        0, 0, 0, 0, 0, 0, 0, 0,          // Identifier = 0 (PLAYING)
+        0x04,                            // 4 attributes
+        0, 0, 0, 1,                      // Title
+        0, 0, 0, 2,                      // Artist
+        0, 0, 0, 3,                      // Album
+        0, 0, 0, 7                       // Playing Time (ms)
+    };
+    [self.avrcpElemReasm setLength:0];
+    [self sendAvrcp:cmd length:sizeof(cmd)];
+}
+
+- (void)sendAvrcpGetPlayStatus {
+    if (!self.avrcpSock || self.avrcpSock.fd < 0) return;
+    uint8_t tx = [self nextAvrcpTx];
+    uint8_t cmd[13] = {
+        (uint8_t)(tx << 4), 0x11, 0x0E,
+        0x01, 0x48, 0x00,
+        0x00, 0x19, 0x58,
+        0x30, 0x00, 0x00, 0x00           // PDU=GET_PLAY_STATUS, len=0
+    };
+    [self sendAvrcp:cmd length:sizeof(cmd)];
+}
+
+- (void)sendAvrcpRegisterNotification:(uint8_t)eventId {
+    if (!self.avrcpSock || self.avrcpSock.fd < 0) return;
+    uint8_t tx = [self nextAvrcpTx];
+    uint8_t cmd[18] = {
+        (uint8_t)(tx << 4), 0x11, 0x0E,
+        0x03, 0x48, 0x00,                // NOTIFY, Panel 0, VENDOR_DEPENDENT
+        0x00, 0x19, 0x58,
+        0x31, 0x00, 0x00, 0x05,          // PDU=REGISTER_NOTIFICATION, len=5
+        eventId, 0, 0, 0, 0              // playback interval = 0
+    };
+    [self sendAvrcp:cmd length:sizeof(cmd)];
+}
+
+- (void)sendAvrcpContinueResponse:(uint8_t)pduId {
+    if (!self.avrcpSock || self.avrcpSock.fd < 0) return;
+    uint8_t tx = [self nextAvrcpTx];
+    uint8_t cmd[14] = {
+        (uint8_t)(tx << 4), 0x11, 0x0E,
+        0x00, 0x48, 0x00,                // CONTROL
+        0x00, 0x19, 0x58,
+        0x40, 0x00, 0x00, 0x01, pduId    // PDU=REQUEST_CONTINUING_RESPONSE
+    };
+    [self sendAvrcp:cmd length:sizeof(cmd)];
+}
+
+- (void)notifyAvrcpVolumeChanged:(uint8_t)vol {
+    if (!self.avrcpSock || self.avrcpSock.fd < 0 || !self.avrcpVolNotifyPending) return;
+    self.avrcpVolNotifyPending = NO;
+    uint8_t avctpRsp0 = (uint8_t)((self.avrcpVolNotifyTx << 4) | 0x02);
+    uint8_t rsp[15] = {
+        avctpRsp0, 0x11, 0x0E, 0x0D, 0x48, 0x00, // 0x0D = CHANGED
+        0x00, 0x19, 0x58, 0x31, 0x00, 0x00, 0x02,
+        0x0D, (uint8_t)(vol & 0x7F)
+    };
+    [self sendAvrcp:rsp length:sizeof(rsp)];
+}
+
+- (void)parseElementAttributesPayload:(const uint8_t *)d length:(size_t)len {
+    if (len < 1) return;
+    uint8_t count = d[0];
+    size_t off = 1;
+    char title[256] = {0}, artist[256] = {0}, album[256] = {0};
+    uint32_t dur_ms = 0;
+    BOOL gotAny = NO;
+
+    for (uint8_t i = 0; i < count && off + 8 <= len; i++) {
+        uint32_t attrId = ((uint32_t)d[off] << 24) | ((uint32_t)d[off + 1] << 16) |
+                          ((uint32_t)d[off + 2] << 8) | d[off + 3];
+        uint16_t vlen = ((uint16_t)d[off + 6] << 8) | d[off + 7];
+        off += 8;
+        if (off + vlen > len) vlen = (uint16_t)(len - off);
+        char val[256];
+        size_t copy = vlen < sizeof(val) - 1 ? vlen : sizeof(val) - 1;
+        memcpy(val, d + off, copy);
+        val[copy] = '\0';
+        off += vlen;
+
+        if (attrId == 1) { strncpy(title, val, sizeof(title) - 1); gotAny = YES; }
+        else if (attrId == 2) { strncpy(artist, val, sizeof(artist) - 1); gotAny = YES; }
+        else if (attrId == 3) { strncpy(album, val, sizeof(album) - 1); gotAny = YES; }
+        else if (attrId == 7) { dur_ms = (uint32_t)strtoul(val, NULL, 10); }
+    }
+
+    if (gotAny) {
+        logmsg(@"Now Playing: \"%s\" — %s%s%s",
+               title[0] ? title : "(unknown)",
+               artist[0] ? artist : "(unknown artist)",
+               album[0] ? " | " : "", album);
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            strncpy(self.webUi->state.title, title, sizeof(self.webUi->state.title) - 1);
+            strncpy(self.webUi->state.artist, artist, sizeof(self.webUi->state.artist) - 1);
+            strncpy(self.webUi->state.album, album, sizeof(self.webUi->state.album) - 1);
+            if (dur_ms > 0) self.webUi->state.track_dur_ms = dur_ms;
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
+    }
+}
+
+- (void)handleAvctpResponse:(const uint8_t *)p length:(size_t)len {
+    if (len < 6) return;
+    uint8_t ctype  = p[3] & 0x0F;
+    uint8_t opcode = p[5];
+    if (opcode != 0x00 || len < 13) return; // only parse VENDOR_DEPENDENT responses
+
+    uint8_t pdu      = p[9];
+    uint8_t pktType  = p[10] & 0x03; // 0=SINGLE, 1=START, 2=CONTINUE, 3=END
+    uint16_t plen    = ((uint16_t)p[11] << 8) | p[12];
+    const uint8_t *params = p + 13;
+    size_t avail = len - 13;
+    if (plen > avail) plen = (uint16_t)avail;
+
+    if (pdu == 0x20 && ctype == 0x0C) { // GET_ELEMENT_ATTRIBUTES (STABLE)
+        if (pktType == 0) {
+            [self parseElementAttributesPayload:params length:plen];
+        } else if (pktType == 1) { // START
+            [self.avrcpElemReasm setLength:0];
+            [self.avrcpElemReasm appendBytes:params length:plen];
+            [self sendAvrcpContinueResponse:0x20];
+        } else if (pktType == 2) { // CONTINUE
+            [self.avrcpElemReasm appendBytes:params length:plen];
+            [self sendAvrcpContinueResponse:0x20];
+        } else if (pktType == 3) { // END
+            [self.avrcpElemReasm appendBytes:params length:plen];
+            [self parseElementAttributesPayload:(const uint8_t *)self.avrcpElemReasm.bytes
+                                         length:self.avrcpElemReasm.length];
+            [self.avrcpElemReasm setLength:0];
+        }
+    } else if (pdu == 0x30 && ctype == 0x0C && plen >= 9) { // GET_PLAY_STATUS
+        uint32_t dur = ((uint32_t)params[0] << 24) | ((uint32_t)params[1] << 16) |
+                       ((uint32_t)params[2] << 8)  | params[3];
+        uint32_t pos = ((uint32_t)params[4] << 24) | ((uint32_t)params[5] << 16) |
+                       ((uint32_t)params[6] << 8)  | params[7];
+        uint8_t st = params[8];
+        if (dur == 0xFFFFFFFFu) dur = 0;
+        if (pos == 0xFFFFFFFFu) pos = 0;
+        self.avrcpPlayStatus = (int)st;
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            self.webUi->state.play_status = (int)st;
+            if (dur > 0) self.webUi->state.track_dur_ms = dur;
+            self.webUi->state.track_pos_ms = pos;
+            self.webUi->state.track_pos_updated_ms = web_now_ms();
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
+    } else if (pdu == 0x31 && (ctype == 0x0F || ctype == 0x0D) && plen >= 1) { // REGISTER_NOTIFICATION
+        uint8_t eventId = params[0];
+        if (eventId == 0x01 && plen >= 2) { // PLAYBACK_STATUS_CHANGED
+            uint8_t st = params[1];
+            self.avrcpPlayStatus = (int)st;
+            if (self.webUi && self.webUi->running) {
+                pthread_mutex_lock(&self.webUi->state.mu);
+                self.webUi->state.play_status = (int)st;
+                pthread_mutex_unlock(&self.webUi->state.mu);
+            }
+            if (ctype == 0x0D) { // CHANGED -> re-register & refresh position
+                logmsg(@"AVRCP Playback status changed -> %s",
+                       st == 1 ? "PLAYING" : (st == 2 ? "PAUSED" : "STOPPED"));
+                [self sendAvrcpRegisterNotification:0x01];
+                [self sendAvrcpGetPlayStatus];
+            }
+        } else if (eventId == 0x02) { // TRACK_CHANGED
+            if (ctype == 0x0D) { // CHANGED -> re-register & fetch new track metadata!
+                logmsg(@"AVRCP Track changed -> fetching Now Playing metadata...");
+                [self sendAvrcpRegisterNotification:0x02];
+                [self sendAvrcpGetElementAttributes];
+                [self sendAvrcpGetPlayStatus];
+            }
+        }
+    }
+}
+
+- (void)handleWebMediaCmd:(NSString *)cmd {
+    dispatch_async(self.avdtpQueue, ^{
+        if ([cmd isEqualToString:@"play"]) {
+            [self sendAvrcpPassThrough:0x44];
+        } else if ([cmd isEqualToString:@"pause"]) {
+            [self sendAvrcpPassThrough:0x46];
+        } else if ([cmd isEqualToString:@"toggle"]) {
+            uint8_t op = (self.avrcpPlayStatus == 1 || self.streaming) ? 0x46 : 0x44;
+            if (self.avrcpPlayStatus == 2) op = 0x44;
+            [self sendAvrcpPassThrough:op];
+        } else if ([cmd isEqualToString:@"next"]) {
+            [self sendAvrcpPassThrough:0x4B];
+        } else if ([cmd isEqualToString:@"prev"]) {
+            [self sendAvrcpPassThrough:0x4C];
+        }
+    });
+}
+
+- (void)handleWebEqPreset:(NSString *)preset {
+    dispatch_async(self.avdtpQueue, ^{
+        self.eqPresetName = preset ?: @"mini";
+        self.eqEnabled = ![self.eqPresetName isEqualToString:@"flat"];
+        mini_eq_set_preset(&self->_decoder.eq, [self.eqPresetName UTF8String]);
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            strncpy(self.webUi->state.eq_preset, [self.eqPresetName UTF8String], sizeof(self.webUi->state.eq_preset) - 1);
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
+        logmsg(@"Web UI switched EQ preset -> %s", [self.eqPresetName UTF8String]);
+    });
+}
+
+- (void)handleWebVolume:(int)pct {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    dispatch_async(self.avdtpQueue, ^{
+        uint8_t vol = (uint8_t)lround((pct * 127.0) / 100.0);
+        self.avrcpVolume = vol;
+        if (self.directOut) {
+            direct_stereo_set_avrcp_volume(self.directOut, vol);
+        } else {
+            set_snapcast_volume_all(pct, vol == 0);
+        }
+        [self notifyAvrcpVolumeChanged:vol];
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            self.webUi->state.volume_pct = pct;
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
+    });
+}
+
+- (void)handleWebLatency:(double)ms {
+    if (ms < 22.0) ms = 22.0;
+    if (ms > 150.0) ms = 150.0;
+    dispatch_async(self.avdtpQueue, ^{
+        if (self.directOut) {
+            self.directOut->target_ms = ms;
+            direct_audio_set_target_ms(&self.directOut->localR, ms);
+            if (self.streaming) {
+                direct_stereo_send_ctrl(self.directOut, BT_UDP_FLAG_RESET);
+            }
+            if (self.webUi && self.webUi->running) {
+                pthread_mutex_lock(&self.webUi->state.mu);
+                self.webUi->state.target_ms = ms;
+                self.webUi->state.buf_target_ms = self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+                pthread_mutex_unlock(&self.webUi->state.mu);
+            }
+            logmsg(@"Web UI updated sync latency target -> %.1f ms", ms);
+        }
+    });
+}
+
 - (void)handleAvctpPacket:(const uint8_t *)p length:(size_t)len {
     if (len < 6) return;
     uint8_t b0 = p[0];
@@ -1318,8 +1715,10 @@ static A2DPSink *g_sink = nil;
     uint8_t cr = (b0 >> 1) & 0x01; // 0 = command, 1 = response
     uint16_t pid = ((uint16_t)p[1] << 8) | p[2];
 
-    if (cr != 0 || pid != 0x110E) {
-        return; // ignore responses or non-AVRCP PIDs
+    if (pid != 0x110E) return;
+    if (cr == 1) {
+        [self handleAvctpResponse:p length:len];
+        return;
     }
 
     uint8_t ctype   = p[3] & 0x0F;
@@ -1414,6 +1813,11 @@ static A2DPSink *g_sink = nil;
                 direct_stereo_set_avrcp_volume(self.directOut, vol);
             } else {
                 set_snapcast_volume_all(pct, muted);
+            }
+            if (self.webUi && self.webUi->running) {
+                pthread_mutex_lock(&self.webUi->state.mu);
+                self.webUi->state.volume_pct = pct;
+                pthread_mutex_unlock(&self.webUi->state.mu);
             }
 
             uint8_t rsp[14] = {
@@ -1593,6 +1997,12 @@ static A2DPSink *g_sink = nil;
                 [self sendSig:rej length:4];
                 break;
             }
+            mini_eq_set_preset(&_decoder.eq, [self.eqPresetName UTF8String]);
+            if (self.webUi && self.webUi->running) {
+                pthread_mutex_lock(&self.webUi->state.mu);
+                strncpy(self.webUi->state.codec, acp == SEID_AAC ? "AAC-LC" : "SBC", sizeof(self.webUi->state.codec) - 1);
+                pthread_mutex_unlock(&self.webUi->state.mu);
+            }
 
             uint8_t rsp[2] = { hdrAccept, AVDTP_SET_CONFIGURATION };
             logmsg(@"  -> SET_CONFIGURATION accepted: SEID=%u (%s) intSEID=%u delayReport=%d",
@@ -1645,6 +2055,16 @@ static A2DPSink *g_sink = nil;
             self.streaming = YES;
             self.rtpSynced = NO;
             [self flushOutputs];
+            if (self.webUi && self.webUi->running) {
+                pthread_mutex_lock(&self.webUi->state.mu);
+                self.webUi->state.streaming = 1;
+                if (self.avrcpPlayStatus != 1) self.webUi->state.play_status = 1;
+                pthread_mutex_unlock(&self.webUi->state.mu);
+            }
+            if (self.avrcpSock) {
+                [self sendAvrcpGetElementAttributes];
+                [self sendAvrcpGetPlayStatus];
+            }
             if (!self.directOut) {
                 if (self.writerL) {
                     route_snapcast_stereo_bluetooth(self.snapLeftClientId);
@@ -1671,6 +2091,11 @@ static A2DPSink *g_sink = nil;
             self.streaming = NO;
             self.rtpSynced = NO;
             [self disconnectOutputs];
+            if (self.webUi && self.webUi->running) {
+                pthread_mutex_lock(&self.webUi->state.mu);
+                self.webUi->state.streaming = 0;
+                pthread_mutex_unlock(&self.webUi->state.mu);
+            }
             uint8_t rsp[2] = { hdrAccept, AVDTP_SUSPEND };
             logmsg(@"  -> SUSPEND accepted");
             [self sendSig:rsp length:2];
@@ -1788,6 +2213,23 @@ static void set_audio_cod(IOBluetoothHostController *ctl, double durationSec) {
     }
 }
 
+static void web_cb_media(void *ctx, const char *cmd) {
+    A2DPSink *sink = (__bridge A2DPSink *)ctx;
+    if (sink && cmd) [sink handleWebMediaCmd:[NSString stringWithUTF8String:cmd]];
+}
+static void web_cb_eq(void *ctx, const char *preset) {
+    A2DPSink *sink = (__bridge A2DPSink *)ctx;
+    if (sink && preset) [sink handleWebEqPreset:[NSString stringWithUTF8String:preset]];
+}
+static void web_cb_volume(void *ctx, int pct) {
+    A2DPSink *sink = (__bridge A2DPSink *)ctx;
+    if (sink) [sink handleWebVolume:pct];
+}
+static void web_cb_latency(void *ctx, double ms) {
+    A2DPSink *sink = (__bridge A2DPSink *)ctx;
+    if (sink) [sink handleWebLatency:ms];
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IONBF, 0);
@@ -1815,6 +2257,9 @@ int main(int argc, const char *argv[]) {
         int testSeid = 0;
         BOOL discoverable = YES;
         BOOL sbcOnly = NO;
+        BOOL webEnabled = YES;
+        NSString *webBind = @"127.0.0.1";
+        int webPort = 8787;
 
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--fifo") == 0 && i + 1 < argc) {
@@ -1854,6 +2299,12 @@ int main(int argc, const char *argv[]) {
                 discoverable = NO;
             } else if (strcmp(argv[i], "--sbc-only") == 0) {
                 sbcOnly = YES;
+            } else if (strcmp(argv[i], "--web-port") == 0 && i + 1 < argc) {
+                webPort = atoi(argv[++i]);
+            } else if (strcmp(argv[i], "--web-bind") == 0 && i + 1 < argc) {
+                webBind = [NSString stringWithUTF8String:argv[++i]];
+            } else if (strcmp(argv[i], "--no-web") == 0) {
+                webEnabled = NO;
             } else if (strcmp(argv[i], "--test-sbc") == 0 && i + 1 < argc) {
                 testFile = [NSString stringWithUTF8String:argv[++i]];
                 testSeid = SEID_SBC;
@@ -1880,7 +2331,7 @@ int main(int argc, const char *argv[]) {
                     memset(rtp, 0, 13);
                     rtp[0] = 0x80; rtp[1] = 0x60; rtp[12] = 0x05;
                     memcpy(rtp + 13, p, n);
-                    decoder_feed_rtp(&dec, rtp, 13 + n, &w, NULL, NULL);
+                    decoder_feed_rtp(&dec, rtp, 13 + n, &w, NULL, NULL, NULL);
                     p += n; rem -= n;
                 }
             } else {
@@ -1934,7 +2385,7 @@ int main(int argc, const char *argv[]) {
             return dec.decoded_frames > 0 ? 0 : 1;
         }
 
-        logmsg(@"=== macOS Native Bluetooth A2DP Sink v5 (Ultra-Low-Latency Direct CoreAudio+UDP Stereo + EQ + AVRCP) ===");
+        logmsg(@"=== macOS Native Bluetooth A2DP Sink v6 (Direct Encrypted Stereo + AVRCP Controls/Now Playing + Live Web UI) ===");
         PcmFifoWriter writerR;
         PcmFifoWriter writerL;
         PcmFifoWriter *writerRPtr = NULL;
@@ -1975,6 +2426,33 @@ int main(int argc, const char *argv[]) {
 
         g_sink = [[A2DPSink alloc] initWithWriter:writerRPtr writerL:writerLPtr directOut:directPtr snapStream:snapStream sbcOnly:sbcOnly eqEnabled:eqEnabled];
         g_sink.snapLeftClientId = snapLeftClient;
+
+        WebUiServer webUi;
+        WebUiServer *webUiPtr = NULL;
+        if (webEnabled) {
+            if (web_ui_start(&webUi, [webBind UTF8String], webPort,
+                             (__bridge void *)g_sink,
+                             web_cb_media, web_cb_eq, web_cb_volume, web_cb_latency) == 0) {
+                webUiPtr = &webUi;
+                g_sink.webUi = webUiPtr;
+                pthread_mutex_lock(&webUi.state.mu);
+                strncpy(webUi.state.eq_preset, eqEnabled ? "mini" : "flat", sizeof(webUi.state.eq_preset) - 1);
+                if (directPtr) {
+                    webUi.state.target_ms = directPtr->target_ms;
+                    webUi.state.hw_lat_ms = directPtr->localR.hw_latency_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+                    webUi.state.buf_target_ms = directPtr->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+                    webUi.state.has_peer = directPtr->has_peer;
+                    if (directPtr->has_peer) {
+                        strncpy(webUi.state.peer_desc, directPtr->peer_desc, sizeof(webUi.state.peer_desc) - 1);
+                    }
+                    webUi.state.encrypted = directPtr->crypto.enabled;
+                }
+                pthread_mutex_unlock(&webUi.state.mu);
+                logmsg(@"Live Web UI running at http://%@:%d", webBind, webPort);
+            } else {
+                logmsg(@"WARNING: Could not start Web UI on %@:%d (errno=%d)", webBind, webPort, errno);
+            }
+        }
 
         // Install CBClassicPeer hook BEFORE initializing IOBluetooth/CBClassicManager
         install_classic_l2cap_hook();
@@ -2036,6 +2514,26 @@ int main(int argc, const char *argv[]) {
             logmsg(@"WARNING: Could not publish AVRCP Target SDP record on PSM 0x0017 (volume sync unavailable)");
         }
 
+        // Publish AVRCP 1.6 Controller (0x110E / 0x110F, Category 1) SDP record on PSM 0x0017
+        // so we can send Play/Pause/Next/Prev and read Now Playing metadata from iOS/macOS/Android!
+        NSDictionary *avrcpCtrlSdpDict = @{
+            @"0001 - ServiceClassIDList": @[ uuid16(0x110E), uuid16(0x110F) ],
+            @"0004 - ProtocolDescriptorList": @[
+                @[ uuid16(0x0100), sdpUint(2, AVCTP_PSM) ],
+                @[ uuid16(0x0017), sdpUint(2, 0x0104) ]
+            ],
+            @"0005 - BrowseGroupList*": @[ uuid16(0x1002) ],
+            @"0009 - BluetoothProfileDescriptorList": @[
+                @[ uuid16(0x110E), sdpUint(2, 0x0106) ]
+            ],
+            @"0100 - ServiceName*": @"AVRCP Controller",
+            @"0311 - SupportedFeatures": sdpUint(2, 0x0001) // Category 1: Player / Recorder
+        };
+        IOBluetoothSDPServiceRecord *avrcpCtrlRec = [IOBluetoothSDPServiceRecord publishedServiceRecordWithDictionary:avrcpCtrlSdpDict];
+        if (avrcpCtrlRec) {
+            logmsg(@"SUCCESS! Published AVRCP Controller (0x110E/0x110F, Cat 1 Media Controls & Now Playing) SDP record!");
+        }
+
         set_audio_cod(ctl, 3600.0);
 
         int wasDiscoverable = IOBluetoothPreferenceGetDiscoverableState();
@@ -2049,10 +2547,22 @@ int main(int argc, const char *argv[]) {
             set_audio_cod(ctl, 3600.0);
         }];
 
-        NSTimer *idleTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *t) {
+        NSTimer *idleTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
             (void)t;
             if (directPtr) {
                 direct_audio_check_idle(&directPtr->localR, 15000);
+            }
+            if (webUiPtr) {
+                web_ui_decay_idle(webUiPtr);
+            }
+        }];
+
+        NSTimer *avrcpPollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
+            (void)t;
+            if (g_sink && g_sink.avrcpSock && g_sink.streaming) {
+                dispatch_async(g_sink.avdtpQueue, ^{
+                    [g_sink sendAvrcpGetPlayStatus];
+                });
             }
         }];
 
@@ -2066,11 +2576,14 @@ int main(int argc, const char *argv[]) {
         logmsg(@"Shutting down...");
         [codTimer invalidate];
         [idleTimer invalidate];
+        [avrcpPollTimer invalidate];
         if (discoverable) {
             IOBluetoothPreferenceSetDiscoverableState(wasDiscoverable);
         }
         [rec removeServiceRecord];
         if (avrcpRec) [avrcpRec removeServiceRecord];
+        if (avrcpCtrlRec) [avrcpCtrlRec removeServiceRecord];
+        if (webUiPtr) web_ui_stop(webUiPtr);
         g_sink = nil;
         if (directPtr) direct_stereo_shutdown(directPtr);
         if (writerRPtr) pcm_writer_shutdown(writerRPtr);

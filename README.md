@@ -6,7 +6,11 @@ Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVR
 
 - **Real Bluetooth Speaker on macOS (SIP intact):** Works with iPhone, iPad, Nintendo Switch, Mac, Android, etc. Advertises as a standard Bluetooth Loudspeaker (`0x240414`) with **A2DP 1.3 Sink (`0x110B`)** and **AVRCP 1.6 Target (`0x110C`)**.
 - **SBC + AAC-LC (LATM) Decoding:** Real-time FFmpeg decoding with `SOCK_STREAM` RTP de-coalescing.
-- **Hardware Volume Sync (AVRCP Absolute Volume):** Pressing the volume buttons on your iPhone smoothly scales volume on both Macs with zero RPC lag.
+- **Hardware Volume Sync & Media Controls (AVRCP 1.6 Target + Controller):**
+  - Bidirectional volume sync with your iPhone's hardware volume buttons.
+  - Reads live **Now Playing** track metadata (title, artist, album, progress) from your phone and sends **Play / Pause / Next / Previous** commands back over Bluetooth.
+- **Built-in Live Audio Monitor Web UI (`http://127.0.0.1:8787`):**
+  - Zero-dependency embedded dashboard with a real-time **24-band FFT spectrum analyzer**, **oscilloscope waveform**, **L/R VU & peak dBFS meters**, live bitrate/PLL/buffer telemetry, Now Playing + media transport buttons, live EQ preset switcher (*Mini Boost / Warm / Vocal / Flat*), volume slider, and latency target toggle.
 - **Dual-Mac Ultra-Low-Latency Stereo Pair (~38 ms total latency):**
   - Right channel plays locally via CoreAudio (`AudioUnit`, 256-frame I/O buffer).
   - Left channel streams over LAN UDP (`:4960`) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac.
@@ -112,6 +116,9 @@ You can also configure these via environment variables (`BT_UDP_PEER`, `BT_UDP_K
 | `--sbc-only` | off | Advertise SBC only (disables AAC-LC; can slightly reduce source encoding latency on some devices). |
 | `--name <name>` | `Mac mini Speakers` | SDP Bluetooth service name. |
 | `--no-discoverable` | off | Do not automatically turn Bluetooth discoverable mode on. |
+| `--web-port <port>` | `8787` | Port for the built-in Live Audio Monitor Web UI (`http://127.0.0.1:8787`). |
+| `--web-bind <ip>` | `127.0.0.1` | Bind address for the Web UI (localhost-only by default for security). |
+| `--no-web` | off | Disable the built-in Web UI server. |
 | `--snapcast` | off | Use legacy Snapcast TCP output (`127.0.0.1:4953` / `4954`) instead of direct CoreAudio + UDP. |
 | `--fifo <path>` | *(none)* | Write decoded 48 kHz S16LE stereo PCM to a named pipe or file. |
 

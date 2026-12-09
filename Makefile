@@ -7,7 +7,7 @@ LDFLAGS = -framework Foundation -framework IOBluetooth -framework CoreBluetooth 
 
 all: bt_a2dp_sink bt_udp_rx
 
-bt_a2dp_sink: bt_a2dp_sink.m direct_audio.h
+bt_a2dp_sink: bt_a2dp_sink.m direct_audio.h web_ui.h
 	$(CC) $(CFLAGS) -o $@ bt_a2dp_sink.m $(LDFLAGS)
 
 bt_udp_rx: bt_udp_rx.c direct_audio.h
