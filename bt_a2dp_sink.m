@@ -288,6 +288,8 @@ typedef struct {
     struct sockaddr_in peer_addr;
     char peer_desc[128];
     int has_peer;
+    BtUdpCrypto crypto;
+    uint8_t session_salt[6];
     uint32_t stream_id;
     uint32_t seq;
     double target_ms;
@@ -302,13 +304,23 @@ typedef struct {
 } DirectStereoOutput;
 
 static int direct_stereo_init(DirectStereoOutput *d, const char *peer_host, int peer_port,
-                              double latency_ms, int stereo_split) {
+                              double latency_ms, int stereo_split, const char *key_file) {
     memset(d, 0, sizeof(*d));
     d->udp_fd = -1;
     d->target_ms = latency_ms;
     d->stereo_split = stereo_split;
+    bt_udp_make_salt(d->session_salt);
     atomic_store(&d->target_gain_q16, 65536u);
     d->cur_gain = 1.0;
+
+    if (key_file && key_file[0]) {
+        int krc = bt_udp_crypto_load_keyfile(&d->crypto, key_file);
+        if (krc != 0) {
+            logmsg(@"ERROR: Failed to load --key-file '%s' (rc=%d; need >= 32 random bytes or 64 hex chars)",
+                   key_file, krc);
+            return -10;
+        }
+    }
 
     int rc = direct_audio_init(&d->localR, latency_ms, "Local-Right");
     if (rc != 0) {
@@ -341,13 +353,14 @@ static int direct_stereo_init(DirectStereoOutput *d, const char *peer_host, int 
     }
 
     d->initialized = 1;
-    logmsg(@"Direct CoreAudio ready: target=%.1f ms | hw_lat=%.2f ms (dev=%u stream=%u safe=%u io=%u) | buf=%.2f ms | peer=%s",
+    logmsg(@"Direct CoreAudio ready: target=%.1f ms | hw_lat=%.2f ms (dev=%u stream=%u safe=%u io=%u) | buf=%.2f ms | peer=%s | crypto=%s",
            d->localR.target_total_ms,
            d->localR.hw_latency_frames * 1000.0 / DIRECT_SAMPLE_RATE,
            d->localR.dev_latency_frames, d->localR.stream_latency_frames,
            d->localR.safety_offset_frames, d->localR.io_buffer_frames,
            d->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE,
-           d->has_peer ? d->peer_desc : "none");
+           d->has_peer ? d->peer_desc : "none",
+           d->crypto.enabled ? "AES-256-CTR+HMAC-SHA256" : "OFF");
     return 0;
 }
 
@@ -367,21 +380,31 @@ static void direct_stereo_reset_gain(DirectStereoOutput *d) {
 
 static void direct_stereo_send_ctrl(DirectStereoOutput *d, uint16_t flags) {
     if (!d->has_peer || d->udp_fd < 0) return;
+    uint8_t pkt[sizeof(BtUdpHeader) + BT_UDP_TAG_LEN];
     BtUdpHeader hdr;
     hdr.magic         = htonl(BT_UDP_MAGIC);
     hdr.stream_id     = htonl(d->stream_id);
     hdr.seq           = htonl(d->seq++);
     hdr.num_frames    = htons(0);
-    hdr.flags         = htons(flags);
+    hdr.flags         = htons((uint16_t)(flags | (d->crypto.enabled ? BT_UDP_FLAG_ENC : 0)));
     hdr.target_ms_x10 = htons((uint16_t)lrint(d->target_ms * 10.0));
     hdr.reserved      = 0;
-    sendto(d->udp_fd, &hdr, sizeof(hdr), 0, (struct sockaddr *)&d->peer_addr, sizeof(d->peer_addr));
+    memcpy(hdr.session_salt, d->session_salt, 6);
+    hdr.salt_pad      = 0;
+    memcpy(pkt, &hdr, sizeof(hdr));
+    size_t pkt_len = bt_udp_seal_packet(&d->crypto, pkt, 0);
+    if (pkt_len > 0) {
+        sendto(d->udp_fd, pkt, pkt_len, 0, (struct sockaddr *)&d->peer_addr, sizeof(d->peer_addr));
+    }
 }
 
 static void direct_stereo_start(DirectStereoOutput *d) {
     if (!d || !d->initialized) return;
+    bt_udp_make_salt(d->session_salt);
     d->stream_id++;
-    if (d->stream_id == 0) d->stream_id = 1;
+    if (d->stream_id == 0 || d->stream_id > 0xFFFFu) {
+        d->stream_id = 1;
+    }
     d->seq = 0;
     d->udp_pkts_sent = 0;
     d->localR.underruns = 0;
@@ -437,7 +460,7 @@ static void direct_stereo_push(DirectStereoOutput *d, const int16_t *interleaved
     }
 
     if (d->has_peer && d->udp_fd >= 0) {
-        uint8_t pkt[sizeof(BtUdpHeader) + BT_UDP_MAX_FRAMES * sizeof(int16_t)];
+        uint8_t pkt[sizeof(BtUdpHeader) + BT_UDP_MAX_FRAMES * sizeof(int16_t) + BT_UDP_TAG_LEN];
         int off = 0;
         const int chunkMax = 240; // 5.0 ms = 480 B payload (well under Ethernet MTU)
         while (off < num_samples) {
@@ -448,14 +471,20 @@ static void direct_stereo_push(DirectStereoOutput *d, const int16_t *interleaved
             hdr.stream_id     = htonl(d->stream_id);
             hdr.seq           = htonl(d->seq++);
             hdr.num_frames    = htons((uint16_t)n);
-            hdr.flags         = htons(0);
+            hdr.flags         = htons((uint16_t)(d->crypto.enabled ? BT_UDP_FLAG_ENC : 0));
             hdr.target_ms_x10 = htons((uint16_t)lrint(d->target_ms * 10.0));
             hdr.reserved      = 0;
+            memcpy(hdr.session_salt, d->session_salt, 6);
+            hdr.salt_pad      = 0;
+            size_t payload_len = (size_t)n * sizeof(int16_t);
             memcpy(pkt, &hdr, sizeof(hdr));
-            memcpy(pkt + sizeof(hdr), d->monoL + off, (size_t)n * sizeof(int16_t));
-            sendto(d->udp_fd, pkt, sizeof(hdr) + (size_t)n * sizeof(int16_t), 0,
-                   (struct sockaddr *)&d->peer_addr, sizeof(d->peer_addr));
-            d->udp_pkts_sent++;
+            memcpy(pkt + sizeof(hdr), d->monoL + off, payload_len);
+            size_t pkt_len = bt_udp_seal_packet(&d->crypto, pkt, payload_len);
+            if (pkt_len > 0) {
+                sendto(d->udp_fd, pkt, pkt_len, 0,
+                       (struct sockaddr *)&d->peer_addr, sizeof(d->peer_addr));
+                d->udp_pkts_sent++;
+            }
             off += n;
         }
     }
@@ -1773,6 +1802,8 @@ int main(int argc, const char *argv[]) {
         BOOL directMode = YES;
         const char *envPeer = getenv("BT_UDP_PEER");
         NSString *peerHost = (envPeer && envPeer[0]) ? [NSString stringWithUTF8String:envPeer] : nil;
+        const char *envKeyFile = getenv("BT_UDP_KEY_FILE");
+        NSString *keyFile = (envKeyFile && envKeyFile[0]) ? [NSString stringWithUTF8String:envKeyFile] : nil;
         int peerPort = BT_UDP_PORT;
         double latencyMs = 38.0;
         BOOL stereoSplit = YES;
@@ -1797,6 +1828,8 @@ int main(int argc, const char *argv[]) {
                 NSArray *parts = [hp componentsSeparatedByString:@":"];
                 peerHost = parts[0];
                 if (parts.count == 2) peerPort = [parts[1] intValue];
+            } else if (strcmp(argv[i], "--key-file") == 0 && i + 1 < argc) {
+                keyFile = [NSString stringWithUTF8String:argv[++i]];
             } else if (strcmp(argv[i], "--latency-ms") == 0 && i + 1 < argc) {
                 latencyMs = atof(argv[++i]);
             } else if (strcmp(argv[i], "--tcp") == 0 && i + 1 < argc) {
@@ -1917,7 +1950,7 @@ int main(int argc, const char *argv[]) {
                 logmsg(@"Output Direct Low-Latency CoreAudio (Single Mac Stereo) | Target=%.1f ms | Codecs=%s | Mini-EQ=%s",
                        latencyMs, sbcOnly ? "SBC" : "SBC + AAC-LC", eqEnabled ? "ON" : "OFF");
             }
-            if (direct_stereo_init(&directOut, peerHost ? [peerHost UTF8String] : NULL, peerPort, latencyMs, stereoSplit ? 1 : 0) != 0) {
+            if (direct_stereo_init(&directOut, peerHost ? [peerHost UTF8String] : NULL, peerPort, latencyMs, stereoSplit ? 1 : 0, keyFile ? [keyFile UTF8String] : NULL) != 0) {
                 return 1;
             }
             directPtr = &directOut;

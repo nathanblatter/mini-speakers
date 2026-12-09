@@ -10,6 +10,7 @@ Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVR
 - **Dual-Mac Ultra-Low-Latency Stereo Pair (~38 ms total latency):**
   - Right channel plays locally via CoreAudio (`AudioUnit`, 256-frame I/O buffer).
   - Left channel streams over LAN UDP (`:4960`) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac.
+  - Optional built-in **AES-256-CTR + HMAC-SHA256** authenticated encryption with anti-replay protection and `--allow <ip>` source-IP filtering via macOS's hardware-accelerated `CommonCrypto` (zero external dependencies, ~2 µs/packet).
   - Both Macs measure their own CoreAudio hardware latency (`device + stream + safety + I/O buffer`) and run a lock-free SPSC ring buffer with an adaptive buffer-fill PI PLL to stay phase-locked to the Bluetooth source clock with zero drift.
 - **Single-Mac Mode:** Run `./bt_a2dp_sink` without `--peer` to use a single Mac as a stereo Bluetooth speaker immediately.
 - **Built-in Mini-Speaker EQ + Soft Limiter:** Zero-latency 4-band biquad EQ tuned for Mac mini speakers (125 Hz HPF, +2.5 dB @ 210 Hz, -2.5 dB @ 1.1 kHz, +2.0 dB high-shelf @ 6 kHz + soft limiter). Toggleable with `--no-eq`.
@@ -68,20 +69,28 @@ Open Bluetooth settings on your iPhone, Nintendo Switch, or laptop and connect t
 
 ### 2b. Dual-Mac Synced Stereo Pair (Recommended)
 
+**(Optional, recommended on shared networks) Generate a shared encryption key** and copy it securely (`chmod 600`) to both Macs:
+
+```zsh
+openssl rand -hex 32 > ~/.bt-mini-speakers.key
+chmod 600 ~/.bt-mini-speakers.key
+scp ~/.bt-mini-speakers.key <LEFT_MAC>:~/.bt-mini-speakers.key
+```
+
 **On the Left Mac** (copy `direct_audio.h` + `bt_udp_rx.c` and compile — no Homebrew/FFmpeg needed):
 
 ```zsh
 clang -O2 -Wall -Wextra -o bt_udp_rx bt_udp_rx.c -framework AudioToolbox -framework CoreAudio -lm
-./bt_udp_rx --port 4960
+./bt_udp_rx --port 4960 --key-file ~/.bt-mini-speakers.key --allow <RIGHT_MAC_LAN_IP>
 ```
 
 **On the Right Mac** (the Bluetooth sink Mac):
 
 ```zsh
-./bt_a2dp_sink --peer <LEFT_MAC_LAN_IP>
+./bt_a2dp_sink --peer <LEFT_MAC_LAN_IP> --key-file ~/.bt-mini-speakers.key
 ```
 
-You can also set `BT_UDP_PEER=<LEFT_MAC_LAN_IP>` in the environment instead of passing `--peer`.
+You can also configure these via environment variables (`BT_UDP_PEER`, `BT_UDP_KEY_FILE`, `BT_UDP_ALLOW_IP`).
 
 ### Revert macOS Bluetooth Back to Normal
 
@@ -96,6 +105,7 @@ You can also set `BT_UDP_PEER=<LEFT_MAC_LAN_IP>` in the environment instead of p
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--peer <host>[:port]` | *(none)* | Stream Left channel via UDP to a second Mac running `bt_udp_rx` (default port `4960`). Also reads `BT_UDP_PEER`. |
+| `--key-file <path>` | *(none)* | Encrypt & authenticate UDP packets with AES-256-CTR + HMAC-SHA256 using a shared 32-byte (or 64-hex-char) key file. Also reads `BT_UDP_KEY_FILE`. |
 | `--latency-ms <ms>` | `38` | Target total acoustic latency in ms (software jitter buffer + measured CoreAudio hardware latency). Try `25`–`30` for Switch gaming on wired Ethernet. |
 | `--no-eq` | off | Disable the 4-band Mac mini speaker biquad EQ & soft limiter. |
 | `--no-stereo-split` | off | Send summed mono to both Macs instead of true Left/Right stereo. |
@@ -110,6 +120,8 @@ You can also set `BT_UDP_PEER=<LEFT_MAC_LAN_IP>` in the environment instead of p
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--port <port>` | `4960` | UDP listen port for incoming Left-channel PCM packets. |
+| `--key-file <path>` | *(none)* | Require AES-256-CTR + HMAC-SHA256 authenticated packets (rejects unencrypted, tampered, or replayed packets). Also reads `BT_UDP_KEY_FILE`. |
+| `--allow <ip>` | *(any)* | Only accept UDP packets from this IPv4 address. Also reads `BT_UDP_ALLOW_IP`. |
 | `--latency-ms <ms>` | `38` | Initial target acoustic latency (automatically synced from the sender's stream header). |
 
 ## License

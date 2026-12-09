@@ -8,3 +8,4 @@ bt_udp_rx
 .DS_Store
 *.log
 *.swp
+*.key

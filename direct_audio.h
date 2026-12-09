@@ -8,7 +8,11 @@
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -26,6 +30,8 @@
 #define BT_UDP_MAX_FRAMES   320u        // 320 mono S16 frames = 640 B payload (6.67 ms)
 #define BT_UDP_FLAG_RESET   0x0001u
 #define BT_UDP_FLAG_STOP    0x0002u
+#define BT_UDP_FLAG_ENC     0x0004u     // AES-256-CTR payload + 16-byte HMAC-SHA256 tag
+#define BT_UDP_TAG_LEN      16u
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;          // htonl(BT_UDP_MAGIC)
@@ -35,7 +41,160 @@ typedef struct __attribute__((packed)) {
     uint16_t flags;          // htons(flags)
     uint16_t target_ms_x10;  // htons(target_total_ms * 10), e.g. 380 = 38.0 ms
     uint16_t reserved;       // 0
+    uint8_t  session_salt[6];// 48-bit (32-bit boot epoch || 16-bit random) nonce prefix
+    uint16_t salt_pad;       // 0 (keeps header 28 bytes, 4-byte aligned)
 } BtUdpHeader;
+
+// ---------------------------------------------------------------------------
+// Authenticated Encryption (AES-256-CTR + HMAC-SHA256 Encrypt-then-MAC)
+// Hardware-accelerated via macOS CommonCrypto (~2 us/pkt, zero external deps).
+// ---------------------------------------------------------------------------
+typedef struct {
+    uint8_t enc_key[32];
+    uint8_t mac_key[32];
+    int     enabled;
+} BtUdpCrypto;
+
+static inline int bt_udp_hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static inline int bt_udp_crypto_load_keyfile(BtUdpCrypto *c, const char *path) {
+    memset(c, 0, sizeof(*c));
+    if (!path || !path[0]) return 0;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    uint8_t raw[256];
+    size_t n = fread(raw, 1, sizeof(raw), f);
+    fclose(f);
+    if (n < 16) return -2;
+
+    // Trim trailing whitespace if key file is ASCII hex
+    size_t trimmed = n;
+    while (trimmed > 0 && isspace(raw[trimmed - 1])) trimmed--;
+
+    uint8_t master[64];
+    size_t master_len = 0;
+
+    // If trimmed length is >= 64 and all hex chars, decode hex -> binary master key
+    int all_hex = (trimmed >= 64 && (trimmed % 2) == 0);
+    for (size_t i = 0; all_hex && i < trimmed; i++) {
+        if (bt_udp_hex_val(raw[i]) < 0) all_hex = 0;
+    }
+    if (all_hex) {
+        size_t bytes = trimmed / 2;
+        if (bytes > sizeof(master)) bytes = sizeof(master);
+        for (size_t i = 0; i < bytes; i++) {
+            master[i] = (uint8_t)((bt_udp_hex_val(raw[i * 2]) << 4) | bt_udp_hex_val(raw[i * 2 + 1]));
+        }
+        master_len = bytes;
+    } else {
+        if (n < 32) return -2;
+        master_len = n > sizeof(master) ? sizeof(master) : n;
+        memcpy(master, raw, master_len);
+    }
+
+    // Domain-separated key derivation via HMAC-SHA256
+    const char *enc_label = "bt-mini-speakers-aes256ctr-v1";
+    const char *mac_label = "bt-mini-speakers-hmacsha256-v1";
+    CCHmac(kCCHmacAlgSHA256, master, master_len, enc_label, strlen(enc_label), c->enc_key);
+    CCHmac(kCCHmacAlgSHA256, master, master_len, mac_label, strlen(mac_label), c->mac_key);
+    memset(master, 0, sizeof(master));
+    memset(raw, 0, sizeof(raw));
+    c->enabled = 1;
+    return 0;
+}
+
+static inline void bt_udp_make_salt(uint8_t salt[6]) {
+    uint32_t ts = (uint32_t)time(NULL);
+    uint32_t rnd = arc4random();
+    salt[0] = (uint8_t)(ts >> 24);
+    salt[1] = (uint8_t)(ts >> 16);
+    salt[2] = (uint8_t)(ts >> 8);
+    salt[3] = (uint8_t)(ts & 0xFF);
+    salt[4] = (uint8_t)(rnd >> 8);
+    salt[5] = (uint8_t)(rnd & 0xFF);
+}
+
+static inline uint32_t bt_udp_salt_ts(const uint8_t salt[6]) {
+    return ((uint32_t)salt[0] << 24) | ((uint32_t)salt[1] << 16) |
+           ((uint32_t)salt[2] << 8)  | (uint32_t)salt[3];
+}
+
+// 96-bit unique nonce (48-bit salt || 16-bit stream_id || 32-bit seq) + 32-bit block counter = 0
+static inline void bt_udp_build_iv(const BtUdpHeader *hdr, uint8_t iv[16]) {
+    uint32_t sid = ntohl(hdr->stream_id);
+    uint32_t seq = ntohl(hdr->seq);
+    memcpy(iv, hdr->session_salt, 6);
+    iv[6]  = (uint8_t)((sid >> 8) & 0xFF);
+    iv[7]  = (uint8_t)(sid & 0xFF);
+    iv[8]  = (uint8_t)(seq >> 24);
+    iv[9]  = (uint8_t)(seq >> 16);
+    iv[10] = (uint8_t)(seq >> 8);
+    iv[11] = (uint8_t)(seq & 0xFF);
+    iv[12] = 0; iv[13] = 0; iv[14] = 0; iv[15] = 0;
+}
+
+static inline int bt_udp_aes256_ctr(const uint8_t key[32], const uint8_t iv[16],
+                                    const uint8_t *in, uint8_t *out, size_t len) {
+    if (len == 0) return 0;
+    CCCryptorRef ref = NULL;
+    CCCryptorStatus st = CCCryptorCreateWithMode(
+        kCCEncrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding,
+        iv, key, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &ref);
+    if (st != kCCSuccess || !ref) return -1;
+    size_t moved = 0;
+    st = CCCryptorUpdate(ref, in, len, out, len, &moved);
+    CCCryptorRelease(ref);
+    return (st == kCCSuccess && moved == len) ? 0 : -2;
+}
+
+// Encrypt payload in-place (pkt = [BtUdpHeader][payload][16-byte tag]) and write 16-byte HMAC-SHA256 tag.
+// Returns total packet length, or 0 on error.
+static inline size_t bt_udp_seal_packet(const BtUdpCrypto *c, uint8_t *pkt, size_t payload_len) {
+    BtUdpHeader *hdr = (BtUdpHeader *)pkt;
+    uint8_t *payload = pkt + sizeof(BtUdpHeader);
+    if (!c || !c->enabled) {
+        return sizeof(BtUdpHeader) + payload_len;
+    }
+    uint8_t iv[16];
+    bt_udp_build_iv(hdr, iv);
+    if (bt_udp_aes256_ctr(c->enc_key, iv, payload, payload, payload_len) != 0) {
+        return 0;
+    }
+    uint8_t full_tag[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, c->mac_key, 32, pkt, sizeof(BtUdpHeader) + payload_len, full_tag);
+    memcpy(pkt + sizeof(BtUdpHeader) + payload_len, full_tag, BT_UDP_TAG_LEN);
+    return sizeof(BtUdpHeader) + payload_len + BT_UDP_TAG_LEN;
+}
+
+// Verify 16-byte HMAC-SHA256 tag (constant-time) and decrypt payload in-place.
+// Returns 0 on success, negative on authentication/format failure.
+static inline int bt_udp_open_packet(const BtUdpCrypto *c, uint8_t *pkt, size_t total_len, size_t payload_len) {
+    if (!c || !c->enabled) {
+        return (total_len >= sizeof(BtUdpHeader) + payload_len) ? 0 : -1;
+    }
+    if (total_len < sizeof(BtUdpHeader) + payload_len + BT_UDP_TAG_LEN) {
+        return -2;
+    }
+    const uint8_t *rx_tag = pkt + sizeof(BtUdpHeader) + payload_len;
+    uint8_t expected[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, c->mac_key, 32, pkt, sizeof(BtUdpHeader) + payload_len, expected);
+    if (timingsafe_bcmp(rx_tag, expected, BT_UDP_TAG_LEN) != 0) {
+        return -3;
+    }
+    uint8_t iv[16];
+    bt_udp_build_iv((const BtUdpHeader *)pkt, iv);
+    uint8_t *payload = pkt + sizeof(BtUdpHeader);
+    if (bt_udp_aes256_ctr(c->enc_key, iv, payload, payload, payload_len) != 0) {
+        return -4;
+    }
+    return 0;
+}
 
 typedef struct {
     int16_t ringL[DIRECT_RING_FRAMES];
