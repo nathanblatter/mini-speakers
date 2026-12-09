@@ -38,7 +38,7 @@
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
-    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableLength];
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     [self updateIconForStreaming:NO reachable:NO];
 
     self.menu = [[NSMenu alloc] initWithTitle:@"mini-speakers"];
