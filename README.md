@@ -1,0 +1,117 @@
+# mini-speakers
+
+Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVRCP 1.6 Audio Sink speaker** — with **SIP still enabled**, **zero binary patching**, hardware volume sync from your iPhone/Switch/laptop, and optional **~38 ms ultra-low-latency dual-Mac true L/R stereo** over LAN UDP.
+
+## Features
+
+- **Real Bluetooth Speaker on macOS (SIP intact):** Works with iPhone, iPad, Nintendo Switch, Mac, Android, etc. Advertises as a standard Bluetooth Loudspeaker (`0x240414`) with **A2DP 1.3 Sink (`0x110B`)** and **AVRCP 1.6 Target (`0x110C`)**.
+- **SBC + AAC-LC (LATM) Decoding:** Real-time FFmpeg decoding with `SOCK_STREAM` RTP de-coalescing.
+- **Hardware Volume Sync (AVRCP Absolute Volume):** Pressing the volume buttons on your iPhone smoothly scales volume on both Macs with zero RPC lag.
+- **Dual-Mac Ultra-Low-Latency Stereo Pair (~38 ms total latency):**
+  - Right channel plays locally via CoreAudio (`AudioUnit`, 256-frame I/O buffer).
+  - Left channel streams over LAN UDP (`:4960`) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac.
+  - Both Macs measure their own CoreAudio hardware latency (`device + stream + safety + I/O buffer`) and run a lock-free SPSC ring buffer with an adaptive buffer-fill PI PLL to stay phase-locked to the Bluetooth source clock with zero drift.
+- **Single-Mac Mode:** Run `./bt_a2dp_sink` without `--peer` to use a single Mac as a stereo Bluetooth speaker immediately.
+- **Built-in Mini-Speaker EQ + Soft Limiter:** Zero-latency 4-band biquad EQ tuned for Mac mini speakers (125 Hz HPF, +2.5 dB @ 210 Hz, -2.5 dB @ 1.1 kHz, +2.0 dB high-shelf @ 6 kHz + soft limiter). Toggleable with `--no-eq`.
+- **Optional Snapcast Fallback (`--snapcast`):** Also supports streaming PCM to Snapcast TCP (`:4953` / `:4954`) or a FIFO (`--fifo`).
+
+## How It Works
+
+macOS normally blocks user-space apps from acting as a Bluetooth A2DP Sink for two reasons:
+
+1. **`bluetoothd` claims L2CAP PSM 25 (`0x0019`) and PSM 23 (`0x0017`) at boot** for macOS's built-in A2DP Source and AVRCP services.
+   - `bluetoothd`'s `PlatformConfig::isServiceSupported` reads `a2dp.ServiceSettings` and `avrcp.ServiceSettings` from `com.apple.MobileBluetooth.debug` preferences without requiring an internal Apple build or disabling SIP.
+   - `./enable-bt-sink.sh` sets both keys to `false` and restarts `bluetoothd`, freeing PSM `0x0019` (AVDTP) and PSM `0x0017` (AVCTP) for user-space SDP + L2CAP registration.
+2. **Legacy `IOBluetoothL2CAPChannel` incoming notifications don't fire on modern macOS.**
+   - Modern macOS routes Classic L2CAP channels through a `CoreBluetooth` (`CBClassicManager`) shim where incoming channels arrive as XPC message `0x1b` containing `kCBMsgArgSocket` (a raw POSIX `AF_UNIX` `SOCK_STREAM` file descriptor).
+   - `bt_a2dp_sink` swizzles `CBClassicManager -handleMsg:args:` inside its own process to take direct ownership of incoming PSM `0x0019` and `0x0017` sockets, then runs a full AVDTP 1.3 + AVRCP 1.6 state machine over them.
+
+> **Note:** While `enable-bt-sink.sh` is active, that Mac's built-in Bluetooth A2DP *output* (connecting AirPods/headphones *from* that Mac) is disabled because `bluetoothd`'s A2DP Source is turned off. Run `./disable-bt-sink.sh` anytime to restore default macOS Bluetooth behavior in 2 seconds.
+
+## Requirements
+
+- macOS (Apple Silicon / modern macOS with `CoreBluetooth` + `IOBluetooth`)
+- Xcode Command Line Tools (`xcode-select --install`)
+- FFmpeg libraries via Homebrew (only needed on the primary Bluetooth sink Mac; the second Mac running `bt_udp_rx` needs **zero** external dependencies):
+
+```zsh
+brew install ffmpeg
+```
+
+## Build
+
+```zsh
+git clone https://github.com/nathanblatter/mini-speakers.git
+cd mini-speakers
+make
+```
+
+This builds both `bt_a2dp_sink` and `bt_udp_rx`.
+
+## Quick Start
+
+### 1. Free Bluetooth PSM 25 & 23 (one-time, persists across reboots)
+
+On the Mac that will accept Bluetooth connections:
+
+```zsh
+./enable-bt-sink.sh
+```
+
+### 2a. Single-Mac Bluetooth Speaker
+
+```zsh
+./bt_a2dp_sink
+```
+
+Open Bluetooth settings on your iPhone, Nintendo Switch, or laptop and connect to your Mac.
+
+### 2b. Dual-Mac Synced Stereo Pair (Recommended)
+
+**On the Left Mac** (copy `direct_audio.h` + `bt_udp_rx.c` and compile — no Homebrew/FFmpeg needed):
+
+```zsh
+clang -O2 -Wall -Wextra -o bt_udp_rx bt_udp_rx.c -framework AudioToolbox -framework CoreAudio -lm
+./bt_udp_rx --port 4960
+```
+
+**On the Right Mac** (the Bluetooth sink Mac):
+
+```zsh
+./bt_a2dp_sink --peer <LEFT_MAC_LAN_IP>
+```
+
+You can also set `BT_UDP_PEER=<LEFT_MAC_LAN_IP>` in the environment instead of passing `--peer`.
+
+### Revert macOS Bluetooth Back to Normal
+
+```zsh
+./disable-bt-sink.sh
+```
+
+## CLI Options
+
+### `bt_a2dp_sink`
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--peer <host>[:port]` | *(none)* | Stream Left channel via UDP to a second Mac running `bt_udp_rx` (default port `4960`). Also reads `BT_UDP_PEER`. |
+| `--latency-ms <ms>` | `38` | Target total acoustic latency in ms (software jitter buffer + measured CoreAudio hardware latency). Try `25`–`30` for Switch gaming on wired Ethernet. |
+| `--no-eq` | off | Disable the 4-band Mac mini speaker biquad EQ & soft limiter. |
+| `--no-stereo-split` | off | Send summed mono to both Macs instead of true Left/Right stereo. |
+| `--sbc-only` | off | Advertise SBC only (disables AAC-LC; can slightly reduce source encoding latency on some devices). |
+| `--name <name>` | `Mac mini Speakers` | SDP Bluetooth service name. |
+| `--no-discoverable` | off | Do not automatically turn Bluetooth discoverable mode on. |
+| `--snapcast` | off | Use legacy Snapcast TCP output (`127.0.0.1:4953` / `4954`) instead of direct CoreAudio + UDP. |
+| `--fifo <path>` | *(none)* | Write decoded 48 kHz S16LE stereo PCM to a named pipe or file. |
+
+### `bt_udp_rx`
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--port <port>` | `4960` | UDP listen port for incoming Left-channel PCM packets. |
+| `--latency-ms <ms>` | `38` | Initial target acoustic latency (automatically synced from the sender's stream header). |
+
+## License
+
+MIT — see [LICENSE](LICENSE).

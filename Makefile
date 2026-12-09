@@ -1,0 +1,17 @@
+CC = clang
+CFLAGS = -O2 -Wall -Wextra -fobjc-arc -I/opt/homebrew/include
+LDFLAGS = -framework Foundation -framework IOBluetooth -framework CoreBluetooth \
+          -framework AudioToolbox -framework CoreAudio \
+          -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib \
+          -lavcodec -lavutil -lswresample -lpthread
+
+all: bt_a2dp_sink bt_udp_rx
+
+bt_a2dp_sink: bt_a2dp_sink.m direct_audio.h
+	$(CC) $(CFLAGS) -o $@ bt_a2dp_sink.m $(LDFLAGS)
+
+bt_udp_rx: bt_udp_rx.c direct_audio.h
+	$(CC) -O2 -Wall -Wextra -o $@ bt_udp_rx.c -framework AudioToolbox -framework CoreAudio -lm
+
+clean:
+	rm -f bt_a2dp_sink bt_udp_rx

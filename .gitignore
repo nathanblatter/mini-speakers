@@ -1,0 +1,10 @@
+# Compiled binaries
+bt_a2dp_sink
+bt_udp_rx
+*.o
+*.dSYM/
+
+# macOS & editor files
+.DS_Store
+*.log
+*.swp
