@@ -36,6 +36,7 @@ typedef struct {
     // Stream & sync stats
     int      connected;
     int      streaming;
+    char     device_name[128];
     char     codec[24];
     int      in_sample_rate;
     uint64_t decoded_frames;
@@ -339,6 +340,7 @@ static const char *WEB_UI_HTML =
 "<div class='pills' id='eq-pills'>"
 "<button class='pill' data-eq='mini' onclick=\"setEq('mini')\">Mini Boost</button>"
 "<button class='pill' data-eq='warm' onclick=\"setEq('warm')\">Warm</button>"
+"<button class='pill' data-eq='basscut' onclick=\"setEq('basscut')\">Bass Cut</button>"
 "<button class='pill' data-eq='vocal' onclick=\"setEq('vocal')\">Vocal</button>"
 "<button class='pill' data-eq='flat' onclick=\"setEq('flat')\">Flat (Off)</button>"
 "</div>"
@@ -390,7 +392,8 @@ static const char *WEB_UI_HTML =
 "    const dot=document.getElementById('dot');"
 "    dot.className='dot'+(d.streaming?' live':(d.connected?' conn':''));"
 "    const bc=document.getElementById('b-codec');"
-"    bc.textContent=d.streaming?(d.codec+' Live'):(d.connected?'Connected (Idle)':'Waiting for BT');"
+"    const dev=d.device_name?(d.device_name+' · '):'';"
+"    bc.textContent=d.streaming?(dev+d.codec+' Live'):(d.connected?(dev+'Connected'):'Waiting for BT');"
 "    bc.className='badge'+(d.streaming?' ok':(d.connected?' hi':''));"
 "    const bcr=document.getElementById('b-crypto');"
 "    bcr.textContent=d.encrypted?'AES-256-CTR + HMAC':'UDP Unencrypted';"
@@ -463,16 +466,17 @@ static void web_build_state_json(WebUiServer *srv, char *out, size_t cap) {
         if (snap.track_dur_ms > 0 && live_pos > snap.track_dur_ms) live_pos = snap.track_dur_ms;
     }
 
-    char e_title[520], e_artist[520], e_album[520], e_peer[200], e_codec[64], e_eq[64];
+    char e_title[520], e_artist[520], e_album[520], e_peer[200], e_codec[64], e_eq[64], e_dev[260];
     web_json_escape(snap.title, e_title, sizeof(e_title));
     web_json_escape(snap.artist, e_artist, sizeof(e_artist));
     web_json_escape(snap.album, e_album, sizeof(e_album));
     web_json_escape(snap.peer_desc, e_peer, sizeof(e_peer));
     web_json_escape(snap.codec, e_codec, sizeof(e_codec));
     web_json_escape(snap.eq_preset, e_eq, sizeof(e_eq));
+    web_json_escape(snap.device_name, e_dev, sizeof(e_dev));
 
     size_t p = (size_t)snprintf(out, cap,
-        "{\"connected\":%s,\"streaming\":%s,\"codec\":\"%s\",\"in_rate\":%d,"
+        "{\"connected\":%s,\"streaming\":%s,\"device_name\":\"%s\",\"codec\":\"%s\",\"in_rate\":%d,"
         "\"decoded_frames\":%llu,\"rtp_packets\":%llu,\"bitrate_kbps\":%.1f,"
         "\"target_ms\":%.1f,\"hw_lat_ms\":%.2f,\"buf_fill_ms\":%.2f,\"buf_target_ms\":%.2f,"
         "\"pll_rate\":%.6f,\"underruns\":%llu,\"udp_pkts\":%llu,"
@@ -483,7 +487,7 @@ static void web_build_state_json(WebUiServer *srv, char *out, size_t cap) {
         "\"vu_l\":%.4f,\"vu_r\":%.4f,\"peak_l\":%.4f,\"peak_r\":%.4f,\"bands\":[",
         snap.connected ? "true" : "false",
         snap.streaming ? "true" : "false",
-        e_codec, snap.in_sample_rate,
+        e_dev, e_codec, snap.in_sample_rate,
         snap.decoded_frames, snap.rtp_packets, snap.bitrate_kbps,
         snap.target_ms, snap.hw_lat_ms, snap.buf_fill_ms, snap.buf_target_ms,
         snap.pll_rate, snap.underruns, snap.udp_pkts,

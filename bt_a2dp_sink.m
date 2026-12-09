@@ -583,6 +583,12 @@ static void mini_eq_set_preset(MiniSpeakerEQ *eq, const char *preset) {
         biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 190.0, 1.0, 4.0);
         biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1200.0, 1.2, -1.5);
         biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 6000.0, 0.7, 0.5);
+    } else if (strcmp(preset, "basscut") == 0) {
+        eq->enabled = 1;
+        biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 190.0, 0.707);
+        biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 240.0, 1.0, -3.0);
+        biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1100.0, 1.2, -1.5);
+        biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 5500.0, 0.7, 2.0);
     } else if (strcmp(preset, "vocal") == 0) {
         eq->enabled = 1;
         biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 150.0, 0.707);
@@ -1142,6 +1148,38 @@ static A2DPSink *g_sink = nil;
     return self;
 }
 
+- (void)refreshConnectedDeviceName {
+    NSString *found = nil;
+    for (IOBluetoothDevice *dev in [IOBluetoothDevice pairedDevices]) {
+        if (![dev isConnected]) continue;
+        // Skip HID peripherals (keyboards/mice, major class 5) when picking the audio source
+        if (dev.deviceClassMajor == 5) continue;
+        if (dev.name.length > 0) {
+            found = dev.name;
+            break;
+        }
+    }
+    if (!found) {
+        for (IOBluetoothDevice *dev in [IOBluetoothDevice pairedDevices]) {
+            if ([dev isConnected] && dev.name.length > 0) {
+                found = dev.name;
+                break;
+            }
+        }
+    }
+    if (self.webUi && self.webUi->running) {
+        pthread_mutex_lock(&self.webUi->state.mu);
+        if (found) {
+            strncpy(self.webUi->state.device_name, [found UTF8String], sizeof(self.webUi->state.device_name) - 1);
+            self.webUi->state.device_name[sizeof(self.webUi->state.device_name) - 1] = '\0';
+        }
+        pthread_mutex_unlock(&self.webUi->state.mu);
+    }
+    if (found) {
+        logmsg(@"Connected Bluetooth audio source: \"%@\"", found);
+    }
+}
+
 - (void)flushOutputs {
     if (self.directOut) {
         direct_stereo_start(self.directOut);
@@ -1221,6 +1259,7 @@ static A2DPSink *g_sink = nil;
             pthread_mutex_lock(&self.webUi->state.mu);
             self.webUi->state.connected = 0;
             self.webUi->state.streaming = 0;
+            self.webUi->state.device_name[0] = '\0';
             strncpy(self.webUi->state.codec, "Idle", sizeof(self.webUi->state.codec) - 1);
             self.webUi->state.volume_pct = 100;
             pthread_mutex_unlock(&self.webUi->state.mu);
@@ -1286,6 +1325,7 @@ static A2DPSink *g_sink = nil;
                 self.webUi->state.connected = 1;
                 pthread_mutex_unlock(&self.webUi->state.mu);
             }
+            [self refreshConnectedDeviceName];
             logmsg(@"  -> Assigned cid=0x%04x (fd=%d) as AVDTP SIGNALING channel", cid, fd);
         } else {
             sock.isMedia = YES;
@@ -2065,6 +2105,7 @@ static A2DPSink *g_sink = nil;
                 [self sendAvrcpGetElementAttributes];
                 [self sendAvrcpGetPlayStatus];
             }
+            [self refreshConnectedDeviceName];
             if (!self.directOut) {
                 if (self.writerL) {
                     route_snapcast_stereo_bluetooth(self.snapLeftClientId);

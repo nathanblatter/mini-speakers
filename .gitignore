@@ -1,6 +1,7 @@
 # Compiled binaries
 bt_a2dp_sink
 bt_udp_rx
+mini_speakers_bar
 *.o
 *.dSYM/
 

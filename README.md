@@ -9,8 +9,9 @@ Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVR
 - **Hardware Volume Sync & Media Controls (AVRCP 1.6 Target + Controller):**
   - Bidirectional volume sync with your iPhone's hardware volume buttons.
   - Reads live **Now Playing** track metadata (title, artist, album, progress) from your phone and sends **Play / Pause / Next / Previous** commands back over Bluetooth.
-- **Built-in Live Audio Monitor Web UI (`http://127.0.0.1:8787`):**
-  - Zero-dependency embedded dashboard with a real-time **24-band FFT spectrum analyzer**, **oscilloscope waveform**, **L/R VU & peak dBFS meters**, live bitrate/PLL/buffer telemetry, Now Playing + media transport buttons, live EQ preset switcher (*Mini Boost / Warm / Vocal / Flat*), volume slider, and latency target toggle.
+- **Built-in Live Audio Monitor Web UI (`http://127.0.0.1:8787`) & Native macOS Menu Bar App (`mini_speakers_bar`):**
+  - Zero-dependency embedded dashboard with a real-time **24-band FFT spectrum analyzer**, **oscilloscope waveform**, **L/R VU & peak dBFS meters**, connected device name, live bitrate/PLL/buffer telemetry, Now Playing + media transport buttons, live EQ preset switcher (*Mini Boost / Warm / Bass Cut / Voice / Flat*), volume slider, and latency target toggle (*25 ms Gaming / 38 ms Music / 55 ms Safe*).
+  - Native macOS menu bar companion (`./mini_speakers_bar`) putting all status, latency toggles, EQ presets, media controls, and a shortcut to the live visualizer right in your menu bar.
 - **Dual-Mac Ultra-Low-Latency Stereo Pair (~38 ms total latency):**
   - Right channel plays locally via CoreAudio (`AudioUnit`, 256-frame I/O buffer).
   - Left channel streams over LAN UDP (`:4960`) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac.
@@ -51,7 +52,7 @@ cd mini-speakers
 make
 ```
 
-This builds both `bt_a2dp_sink` and `bt_udp_rx`.
+This builds `bt_a2dp_sink`, `bt_udp_rx`, and `mini_speakers_bar`.
 
 ## Quick Start
 
