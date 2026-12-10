@@ -82,11 +82,11 @@
 
     NSMenuItem *lat25 = [[NSMenuItem alloc] initWithTitle:@"Gaming (25 ms)" action:@selector(onSelectLatency:) keyEquivalent:@""];
     lat25.target = self; lat25.tag = 25;
-    NSMenuItem *lat38 = [[NSMenuItem alloc] initWithTitle:@"Music / Balanced (38 ms)" action:@selector(onSelectLatency:) keyEquivalent:@""];
+    NSMenuItem *lat38 = [[NSMenuItem alloc] initWithTitle:@"Switch / Low (38 ms)" action:@selector(onSelectLatency:) keyEquivalent:@""];
     lat38.target = self; lat38.tag = 38;
-    NSMenuItem *lat55 = [[NSMenuItem alloc] initWithTitle:@"Safe (55 ms)" action:@selector(onSelectLatency:) keyEquivalent:@""];
-    lat55.target = self; lat55.tag = 55;
-    self.latencyItems = @[ lat25, lat38, lat55 ];
+    NSMenuItem *lat80 = [[NSMenuItem alloc] initWithTitle:@"Smooth AAC / Music (80 ms)" action:@selector(onSelectLatency:) keyEquivalent:@""];
+    lat80.target = self; lat80.tag = 80;
+    self.latencyItems = @[ lat25, lat38, lat80 ];
     for (NSMenuItem *it in self.latencyItems) [self.menu addItem:it];
 
     [self.menu addItem:[NSMenuItem separatorItem]];

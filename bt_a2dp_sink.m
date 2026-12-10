@@ -1094,6 +1094,8 @@ static NSDictionary *sdpUint(int size, int value) {
 @property (nonatomic, strong) NSMutableData *avrcpElemReasm;
 @property (nonatomic, assign) int avrcpPlayStatus; // 0=stopped, 1=playing, 2=paused
 @property (nonatomic, strong) NSString *eqPresetName;
+@property (nonatomic, assign) BOOL userSetLatency;
+@property (nonatomic, assign) double defaultLatencyMs;
 @property (nonatomic, assign) WebUiServer *webUi;
 @property (nonatomic, strong) NSMutableData *sigReasmBuf;
 @property (nonatomic, assign) int activeSeid;
@@ -1146,6 +1148,22 @@ static A2DPSink *g_sink = nil;
         memset(&_decoder, 0, sizeof(_decoder));
     }
     return self;
+}
+
+- (void)onBluetoothDeviceConnected:(IOBluetoothUserNotification *)note device:(IOBluetoothDevice *)dev {
+    (void)note;
+    if (!dev) return;
+    NSUInteger svcCount = dev.services.count;
+    logmsg(@"ACL connected: \"%@\" (%@) cached_services=%lu",
+           dev.name ?: @"?", dev.addressString ?: @"?", (unsigned long)svcCount);
+    // macOS bluetoothd drops incoming L2CAP PSM 0x19 ("Can't find service UUID associated with psm:0x19")
+    // if it has 0 cached SDP records for the remote device (common on Nintendo Switch!).
+    // Trigger an immediate SDP query so bluetoothd caches A2DP Source (0x110A) right away.
+    if (svcCount == 0) {
+        logmsg(@"  -> Device \"%@\" has 0 cached SDP services; triggering performSDPQuery so bluetoothd accepts PSM 0x19!",
+               dev.name ?: @"?");
+        [dev performSDPQuery:nil];
+    }
 }
 
 - (void)refreshConnectedDeviceName {
@@ -1586,7 +1604,7 @@ static A2DPSink *g_sink = nil;
         else if (attrId == 7) { dur_ms = (uint32_t)strtoul(val, NULL, 10); }
     }
 
-    if (gotAny) {
+    if (gotAny && (title[0] || artist[0])) {
         logmsg(@"Now Playing: \"%s\" — %s%s%s",
                title[0] ? title : "(unknown)",
                artist[0] ? artist : "(unknown artist)",
@@ -1731,6 +1749,7 @@ static A2DPSink *g_sink = nil;
     if (ms < 22.0) ms = 22.0;
     if (ms > 150.0) ms = 150.0;
     dispatch_async(self.avdtpQueue, ^{
+        self.userSetLatency = YES;
         if (self.directOut) {
             self.directOut->target_ms = ms;
             direct_audio_set_target_ms(&self.directOut->localR, ms);
@@ -2038,9 +2057,25 @@ static A2DPSink *g_sink = nil;
                 break;
             }
             mini_eq_set_preset(&_decoder.eq, [self.eqPresetName UTF8String]);
+            // Auto-tune buffer depth by codec unless user manually pinned latency:
+            // - SBC (e.g. Nintendo Switch) streams steady ~15ms packets -> 32ms ultra-low gaming latency
+            // - AAC-LC (e.g. iPhone) batches 3-4 frames (~65ms radio bursts) -> 80ms for 0 underruns
+            if (self.directOut && !self.userSetLatency) {
+                double autoMs = (acp == SEID_AAC) ? 80.0 : self.defaultLatencyMs;
+                if (autoMs < 32.0 && acp == SEID_SBC) autoMs = 32.0;
+                self.directOut->target_ms = autoMs;
+                direct_audio_set_target_ms(&self.directOut->localR, autoMs);
+                logmsg(@"  -> Auto-tuned direct sync latency for %s -> %.1f ms (buf=%.1f ms)",
+                       acp == SEID_AAC ? "AAC-LC" : "SBC", autoMs,
+                       self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE);
+            }
             if (self.webUi && self.webUi->running) {
                 pthread_mutex_lock(&self.webUi->state.mu);
                 strncpy(self.webUi->state.codec, acp == SEID_AAC ? "AAC-LC" : "SBC", sizeof(self.webUi->state.codec) - 1);
+                if (self.directOut) {
+                    self.webUi->state.target_ms = self.directOut->target_ms;
+                    self.webUi->state.buf_target_ms = self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+                }
                 pthread_mutex_unlock(&self.webUi->state.mu);
             }
 
@@ -2467,6 +2502,7 @@ int main(int argc, const char *argv[]) {
 
         g_sink = [[A2DPSink alloc] initWithWriter:writerRPtr writerL:writerLPtr directOut:directPtr snapStream:snapStream sbcOnly:sbcOnly eqEnabled:eqEnabled];
         g_sink.snapLeftClientId = snapLeftClient;
+        g_sink.defaultLatencyMs = latencyMs;
 
         WebUiServer webUi;
         WebUiServer *webUiPtr = NULL;
@@ -2497,6 +2533,10 @@ int main(int argc, const char *argv[]) {
 
         // Install CBClassicPeer hook BEFORE initializing IOBluetooth/CBClassicManager
         install_classic_l2cap_hook();
+
+        IOBluetoothUserNotification *aclConnNotif = [IOBluetoothDevice registerForConnectNotifications:g_sink
+                                                                                             selector:@selector(onBluetoothDeviceConnected:device:)];
+        (void)aclConnNotif;
 
         IOBluetoothHostController *ctl = [IOBluetoothHostController defaultController];
         if (!ctl) {
@@ -2624,6 +2664,7 @@ int main(int argc, const char *argv[]) {
         [rec removeServiceRecord];
         if (avrcpRec) [avrcpRec removeServiceRecord];
         if (avrcpCtrlRec) [avrcpCtrlRec removeServiceRecord];
+        if (aclConnNotif) [aclConnNotif unregister];
         if (webUiPtr) web_ui_stop(webUiPtr);
         g_sink = nil;
         if (directPtr) direct_stereo_shutdown(directPtr);
