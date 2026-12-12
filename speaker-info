@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""speaker-info — Live CLI utility for mini-speakers (Left receiver & Right sink).
+
+Usage:
+  speaker-info             Show current speaker status once
+  speaker-info --watch     Live-updating terminal dashboard (Ctrl-C to exit)
+  speaker-info --json      Dump raw JSON from the local status API
+  speaker-info --url URL   Query a specific status URL (default: auto-detect :8788 / :8787)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+def fetch_json(url: str, timeout: float = 0.8):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def detect_endpoint(explicit_url: str | None):
+    if explicit_url:
+        base = explicit_url.rstrip("/")
+        api = base if base.endswith("/api/state") else f"{base}/api/state"
+        return api, fetch_json(api)
+    for port in (8788, 8787):
+        api = f"http://127.0.0.1:{port}/api/state"
+        try:
+            return api, fetch_json(api)
+        except Exception:
+            continue
+    return None, None
+
+
+def meter_bar(val: float, width: int = 24) -> str:
+    n = max(0, min(width, int(round(val * width * 1.4))))
+    return "█" * n + "░" * (width - n)
+
+
+def to_db(v: float) -> str:
+    if v <= 0.0002:
+        return " -∞ dB"
+    return f"{20.0 * math.log10(v):5.1f} dB"
+
+
+def fmt_uptime(sec: int) -> str:
+    h, rem = divmod(int(sec), 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m {s}s"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def render_left(d: dict, api_url: str) -> str:
+    streaming = d.get("streaming", False)
+    ping_ago = d.get("last_ping_ago_ms", -1)
+    linked = 0 <= ping_ago < 6500
+    dot = "● STREAMING" if streaming else ("◐ LINKED (IDLE)" if linked else "○ WAITING")
+    enc = "AES-256-CTR + HMAC" if d.get("encrypted") else "Unencrypted"
+    sender = d.get("sender_ip") or d.get("allow_ip") or "any"
+    bad = d.get("rej_ip", 0) + d.get("rej_auth", 0) + d.get("rej_replay", 0)
+    sec_str = "Clean (0 rejected)" if bad == 0 else f"ip={d.get('rej_ip',0)} auth={d.get('rej_auth',0)} replay={d.get('rej_replay',0)}"
+    web_url = api_url.replace("/api/state", "")
+
+    lines = [
+        f"mini-speakers · Left Speaker   [{dot}]",
+        "─" * 58,
+        f"  Right Mini : {sender}  (heartbeat: {f'{ping_ago} ms ago' if linked else 'none'})",
+        f"  UDP / Sec  : :{d.get('udp_port', 4960)}  ·  {enc}  ·  {sec_str}",
+        f"  CoreAudio  : 48 kHz  ·  HW {d.get('hw_lat_ms', 0):.2f} ms ({d.get('io_buffer_frames', 0)} frames)",
+        f"  Sync Buf   : {d.get('buf_fill_ms', 0):.1f} / {d.get('buf_target_ms', 0):.1f} ms  (Target {d.get('target_ms', 0):.0f} ms)",
+        f"  PLL Clock  : {d.get('pll_rate', 1.0):.6f}x  ·  Underruns: {d.get('underruns', 0)}  ·  Drops: {d.get('drops', 0)}",
+        f"  Packets    : {d.get('rx_pkts', 0):,} rx  ·  Uptime: {fmt_uptime(d.get('uptime_s', 0))}",
+        f"  Level (L)  : [{meter_bar(d.get('vu', 0.0))}] {to_db(d.get('peak', 0.0))}",
+        f"  Dashboard  : {web_url}",
+    ]
+    return "\n".join(lines)
+
+
+def render_right(d: dict, api_url: str) -> str:
+    streaming = d.get("streaming", False)
+    connected = d.get("connected", False)
+    dev = d.get("device_name") or "No device"
+    dot = "● STREAMING" if streaming else ("◐ CONNECTED" if connected else "○ WAITING")
+    peer = d.get("peer_desc", "")
+    if d.get("has_peer"):
+        peer_str = (
+            f"{peer} ● Online ({d.get('peer_rtt_ms', 0):.1f} ms RTT, {d.get('peer_underruns', 0)} ur, {d.get('peer_drops', 0)} drops)"
+            if d.get("peer_online")
+            else f"{peer} ○ Offline"
+        )
+    else:
+        peer_str = "Single Mac"
+    web_url = api_url.replace("/api/state", "")
+    lines = [
+        f"mini-speakers · Right Sink     [{dot}]",
+        "─" * 58,
+        f"  Source     : {dev}  ·  {d.get('codec', 'Idle')} ({d.get('bitrate_kbps', 0):.0f} kbps)  ·  EQ: {d.get('eq_preset', 'mini')}",
+        f"  Left Mini  : {peer_str}",
+        f"  CoreAudio  : 48 kHz  ·  HW {d.get('hw_lat_ms', 0):.2f} ms  ·  Vol: {d.get('volume_pct', 100)}%",
+        f"  Sync Buf   : {d.get('buf_fill_ms', 0):.1f} / {d.get('buf_target_ms', 0):.1f} ms  (Target {d.get('target_ms', 0):.0f} ms)",
+        f"  PLL Clock  : {d.get('pll_rate', 1.0):.6f}x  ·  Underruns: {d.get('underruns', 0)}  ·  UDP TX: {d.get('udp_pkts', 0):,}",
+        f"  Level (L)  : [{meter_bar(d.get('vu_l', 0.0))}] {to_db(d.get('peak_l', 0.0))}",
+        f"  Level (R)  : [{meter_bar(d.get('vu_r', 0.0))}] {to_db(d.get('peak_r', 0.0))}",
+        f"  Dashboard  : {web_url}",
+    ]
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="View live mini-speakers telemetry")
+    ap.add_argument("-w", "--watch", action="store_true", help="Refresh continuously (Ctrl-C to quit)")
+    ap.add_argument("--interval", type=float, default=0.4, help="Watch refresh interval in seconds")
+    ap.add_argument("--json", action="store_true", help="Print raw JSON state")
+    ap.add_argument("--url", default=None, help="Explicit status URL (e.g. http://127.0.0.1:8788)")
+    args = ap.parse_args()
+
+    try:
+        while True:
+            api, data = detect_endpoint(args.url)
+            if data is None:
+                if args.json:
+                    print(json.dumps({"online": False}))
+                else:
+                    msg = "mini-speakers offline (checked http://127.0.0.1:8788 and :8787)"
+                    if args.watch:
+                        sys.stdout.write("\033[2J\033[H" + msg + "\n")
+                        sys.stdout.flush()
+                    else:
+                        print(msg, file=sys.stderr)
+                        sys.exit(1)
+            else:
+                if args.json:
+                    print(json.dumps(data, indent=2))
+                else:
+                    out = render_left(data, api) if data.get("role") == "left" else render_right(data, api)
+                    if args.watch:
+                        sys.stdout.write("\033[2J\033[H" + out + "\n\n(Press Ctrl-C to exit)\n")
+                        sys.stdout.flush()
+                    else:
+                        print(out)
+            if not args.watch:
+                break
+            time.sleep(max(0.1, args.interval))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

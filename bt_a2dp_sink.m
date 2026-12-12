@@ -1333,10 +1333,34 @@ static NSDictionary *sdpUint(int size, int value) {
 - (void)handleIncomingSocketFD:(int)fd psm:(uint16_t)psm cid:(uint16_t)cid outMTU:(uint16_t)outMTU peerName:(NSString *)peerName peerAddr:(NSString *)peerAddr;
 @end
 
+static NSMutableArray<NSString *> *g_extraGamingPatterns = nil;
+
 static BOOL is_gaming_console_name(NSString *name) {
     if (!name || name.length == 0) return NO;
-    return ([name rangeOfString:@"Switch" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [name rangeOfString:@"Nintendo" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    static NSArray<NSString *> *patterns = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        patterns = @[
+            // Consoles
+            @"Nintendo", @"Switch",
+            @"PlayStation", @"PS5", @"PS4", @"DualSense",
+            // Popular PS5 / Switch USB Bluetooth audio transmitters
+            @"Creative", @"BT-W", @"Avantree", @"DG80", @"C81", @"Orbit",
+            @"Audikast", @"HomeSpot", @"UGREEN", @"GuliKit", @"Skull",
+            @"BTD 600", @"BTD600", @"Sennheiser BTD", @"FiiO", @"BTA"
+        ];
+    });
+    for (NSString *pat in patterns) {
+        if ([name rangeOfString:pat options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    for (NSString *pat in g_extraGamingPatterns) {
+        if (pat.length > 0 && [name rangeOfString:pat options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static A2DPSink *g_sink = nil;
@@ -2733,15 +2757,18 @@ static void swizzled_pairingFailed(id self, SEL _cmd, id agent, id peer, NSError
             if ([a isKindOfClass:[NSString class]]) pAddr = (NSString *)a;
         }
         if (is_gaming_console_name(pName)) {
-            logmsg(@"Auto-healing stale Switch pairing for \"%@\" (%@) after Code=11 rejection — removing stale record so retry pairs cleanly!",
+            logmsg(@"Auto-healing stale gaming pairing for \"%@\" (%@) after Code=11 rejection — removing stale record so retry pairs cleanly!",
                    pName, pAddr ?: @"?");
             dispatch_async(dispatch_get_main_queue(), ^{
                 SEL selRemove = NSSelectorFromString(@"remove");
                 for (IOBluetoothDevice *dev in [IOBluetoothDevice pairedDevices]) {
-                    BOOL match = (pAddr.length > 0 && dev.addressString &&
-                                  [[dev.addressString stringByReplacingOccurrencesOfString:@"-" withString:@":"]
-                                      caseInsensitiveCompare:[pAddr stringByReplacingOccurrencesOfString:@"-" withString:@":"]] == NSOrderedSame)
-                              || is_gaming_console_name(dev.name);
+                    BOOL match = NO;
+                    if (pAddr.length > 0 && dev.addressString) {
+                        match = ([[dev.addressString stringByReplacingOccurrencesOfString:@"-" withString:@":"]
+                                     caseInsensitiveCompare:[pAddr stringByReplacingOccurrencesOfString:@"-" withString:@":"]] == NSOrderedSame);
+                    } else if (pName.length > 0 && dev.name) {
+                        match = ([dev.name caseInsensitiveCompare:pName] == NSOrderedSame);
+                    }
                     if (match && [dev respondsToSelector:selRemove]) {
                         ((void (*)(id, SEL))objc_msgSend)(dev, selRemove);
                         logmsg(@"  -> Removed stale pairing record for \"%@\" (%@)", dev.name ?: @"?", dev.addressString ?: @"?");
@@ -2879,6 +2906,9 @@ int main(int argc, const char *argv[]) {
                 discoverable = NO;
             } else if (strcmp(argv[i], "--sbc-only") == 0) {
                 sbcOnly = YES;
+            } else if (strcmp(argv[i], "--gaming-match") == 0 && i + 1 < argc) {
+                if (!g_extraGamingPatterns) g_extraGamingPatterns = [NSMutableArray array];
+                [g_extraGamingPatterns addObject:[NSString stringWithUTF8String:argv[++i]]];
             } else if (strcmp(argv[i], "--web-port") == 0 && i + 1 < argc) {
                 webPort = atoi(argv[++i]);
             } else if (strcmp(argv[i], "--web-bind") == 0 && i + 1 < argc) {

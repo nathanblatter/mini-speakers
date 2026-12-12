@@ -5,9 +5,9 @@ Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVR
 ## Features
 
 - **Real Bluetooth Speaker on macOS (SIP intact):** Works with iPhone, iPad, Nintendo Switch / Switch 2, Mac, Android, etc. Advertises as a standard Bluetooth Loudspeaker (`0x240414`) with **A2DP 1.3 Sink (`0x110B`)** and **AVRCP 1.6 Target (`0x110C`)**.
-- **SBC + AAC-LC (LATM) Decoding & Nintendo Switch Low-Latency Mode:**
+- **SBC + AAC-LC (LATM) Decoding & Console Gaming Mode (Nintendo Switch / Switch 2 + PS5):**
   - Real-time FFmpeg decoding with `SOCK_STREAM` RTP de-coalescing.
-  - Automatically detects Nintendo Switch / Switch 2 on L2CAP connect to negotiate **SBC** (eliminating AAC encoder/framing lag while keeping full **AAC-LC** for iPhone/iPad), disables unanswered AVRCP media polling, and **auto-heals stale Just Works pairing rejections** (`Code=11`) so Switch reconnects cleanly without manual unpairing.
+  - Automatically detects Nintendo Switch / Switch 2, PlayStation / PS5, and popular PS5 USB Bluetooth audio transmitters (`Creative BT-W*`, `Avantree`, `UGREEN`, `HomeSpot`, `GuliKit`, `Skull`, `FiiO`, `Sennheiser BTD`, or custom `--gaming-match <name>`) on L2CAP connect to negotiate **SBC** (eliminating AAC encoder/framing lag while keeping full **AAC-LC** for iPhone/iPad), auto-selects `Gaming` EQ, disables unanswered AVRCP media polling, and **auto-heals stale Just Works pairing rejections** (`Code=11`) so consoles/dongles reconnect cleanly without manual unpairing.
 - **Adaptive Jitter Buffer & Predictive Packet Loss Concealment (PLC):**
   - Continuously tracks live Bluetooth RF burst gaps (e.g. Joy-Con 2.4 GHz sharing) and smoothly adjusts sync latency in real time across both Mac minis (`AVDTP_DELAYREPORT` + instant click-free buffer snap).
   - Pitch-matched autocorrelation PLC synthesizes smooth decaying tails during transient RF drops with fast ~14 ms resume instead of audible silence gaps.
@@ -16,7 +16,7 @@ Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVR
   - Reads live **Now Playing** track metadata (title, artist, album, progress) from your phone and sends **Play / Pause / Next / Previous** commands back over Bluetooth.
 - **Built-in Live Audio Monitor Web UI (`http://127.0.0.1:8787`) & Native macOS Menu Bar App (`mini_speakers_bar`):**
   - Zero-dependency embedded dashboard with a real-time **24-band FFT spectrum analyzer**, **oscilloscope waveform**, **L/R VU & peak dBFS meters**, connected device name, live bitrate/PLL/buffer telemetry, **live encrypted Left-speaker heartbeat (online status, LAN RTT, underruns, packet drops)**, Now Playing + media transport buttons, live EQ preset switcher (*Mini Boost / Gaming / Warm / Bass Cut / Voice / Flat*), volume slider, and latency target toggle (*25 ms Gaming / 38 ms Music / 55 ms Safe*).
-  - Native macOS menu bar companion (`./mini_speakers_bar`) putting all status, Left-speaker health, latency toggles, EQ presets, media controls, and a shortcut to the live visualizer right in your menu bar.
+  - Native macOS menu bar companions (`./mini_speakers_bar` on the Right Mac, `./left_speaker_bar` on the Left Mac) plus a live terminal CLI (`./speaker-info`, `--watch`, `--json`) and Left-speaker localhost dashboard (`http://127.0.0.1:8788`).
 - **Dual-Mac Ultra-Low-Latency Stereo Pair (~8.7 ms CoreAudio HW latency):**
   - Right channel plays locally via CoreAudio (`AudioUnit`, 128-frame I/O buffer, `NSActivityLatencyCritical` P-core pinning, `IOPMAssertion` anti-sleep).
   - Left channel streams over LAN UDP (`:4960`, `NET_SERVICE_TYPE_VO` + DSCP EF) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac with bidirectional encrypted heartbeat telemetry.
@@ -58,7 +58,7 @@ cd mini-speakers
 make
 ```
 
-This builds `bt_a2dp_sink`, `bt_udp_rx`, and `mini_speakers_bar`.
+This builds `bt_a2dp_sink`, `bt_udp_rx`, `mini_speakers_bar`, and `left_speaker_bar`.
 
 ## Quick Start
 
@@ -121,6 +121,7 @@ You can also configure these via environment variables (`BT_UDP_PEER`, `BT_UDP_K
 | `--no-eq` | off | Disable the 4-band Mac mini speaker biquad EQ & soft limiter. |
 | `--no-stereo-split` | off | Send summed mono to both Macs instead of true Left/Right stereo. |
 | `--sbc-only` | off | Advertise SBC only (disables AAC-LC; can slightly reduce source encoding latency on some devices). |
+| `--gaming-match <str>` | *(built-in list)* | Add an extra case-insensitive device-name substring to trigger console gaming mode (SBC + Gaming EQ + adaptive jitter). May be repeated. |
 | `--name <name>` | `Mac mini Speakers` | SDP Bluetooth service name. |
 | `--no-discoverable` | off | Do not automatically turn Bluetooth discoverable mode on. |
 | `--web-port <port>` | `8787` | Port for the built-in Live Audio Monitor Web UI (`http://127.0.0.1:8787`). |
@@ -137,6 +138,8 @@ You can also configure these via environment variables (`BT_UDP_PEER`, `BT_UDP_K
 | `--key-file <path>` | *(none)* | Require AES-256-CTR + HMAC-SHA256 authenticated packets (rejects unencrypted, tampered, or replayed packets). Also reads `BT_UDP_KEY_FILE`. |
 | `--allow <ip>` | *(any)* | Only accept UDP packets from this IPv4 address. Also reads `BT_UDP_ALLOW_IP`. |
 | `--latency-ms <ms>` | `38` | Initial target acoustic latency (automatically synced from the sender's stream header). |
+| `--web-port <port>` | `8788` | Port for the Left-speaker localhost status API & live dashboard (`http://127.0.0.1:8788`). |
+| `--no-web` | off | Disable the Left-speaker status HTTP server. |
 
 ## License
 

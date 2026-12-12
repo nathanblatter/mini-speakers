@@ -2,6 +2,7 @@
 bt_a2dp_sink
 bt_udp_rx
 mini_speakers_bar
+left_speaker_bar
 *.o
 *.dSYM/
 

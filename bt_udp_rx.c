@@ -5,6 +5,7 @@
 // CoreAudio with adaptive PLL sync (~38 ms total latency).
 
 #include "direct_audio.h"
+#include "rx_web_ui.h"
 
 #include <errno.h>
 #include <netinet/in.h>
@@ -46,6 +47,8 @@ int main(int argc, char **argv) {
     double latency_ms = 38.0;
     const char *key_file = getenv("BT_UDP_KEY_FILE");
     const char *allow_ip = getenv("BT_UDP_ALLOW_IP");
+    int web_port = 8788;
+    int web_enabled = 1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
@@ -56,6 +59,10 @@ int main(int argc, char **argv) {
             key_file = argv[++i];
         } else if (strcmp(argv[i], "--allow") == 0 && i + 1 < argc) {
             allow_ip = argv[++i];
+        } else if (strcmp(argv[i], "--web-port") == 0 && i + 1 < argc) {
+            web_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--no-web") == 0) {
+            web_enabled = 0;
         }
     }
 
@@ -93,6 +100,23 @@ int main(int argc, char **argv) {
     if (rc != 0) {
         fprintf(stderr, "ERROR: direct_audio_init failed (%d)\n", rc);
         return 1;
+    }
+
+    RxWebServer web;
+    RxWebServer *webPtr = NULL;
+    if (web_enabled && web_port > 0) {
+        if (rx_web_start(&web, web_port, port, crypto.enabled, has_allow ? allow_ip : "") == 0) {
+            webPtr = &web;
+            pthread_mutex_lock(&web.state.mu);
+            web.state.target_ms = player.target_total_ms;
+            web.state.hw_lat_ms = player.hw_latency_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+            web.state.io_buffer_frames = player.io_buffer_frames;
+            web.state.buf_target_ms = player.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+            pthread_mutex_unlock(&web.state.mu);
+            logf_ts("Left speaker status UI running at http://127.0.0.1:%d", web_port);
+        } else {
+            logf_ts("WARNING: Could not bind Left speaker status UI on 127.0.0.1:%d", web_port);
+        }
     }
 
     logf_ts("bt_udp_rx ready on UDP :%d | crypto=%s | allow=%s | target_total=%.1f ms | hw_lat=%.2f ms "
@@ -164,6 +188,20 @@ int main(int argc, char **argv) {
         }
         if (sr == 0) {
             direct_audio_check_idle(&player, 15000);
+            if (webPtr) {
+                rx_web_decay_idle(webPtr);
+                pthread_mutex_lock(&webPtr->state.mu);
+                webPtr->state.streaming = atomic_load_explicit(&player.unit_running, memory_order_acquire) && stream_active;
+                webPtr->state.buf_fill_ms = webPtr->state.streaming ? (player.ewma_fill * 1000.0 / DIRECT_SAMPLE_RATE) : 0.0;
+                webPtr->state.pll_rate = player.rate;
+                webPtr->state.underruns = player.underruns;
+                webPtr->state.overruns = player.overruns;
+                webPtr->state.drops = dropped_pkts;
+                webPtr->state.rej_ip = rej_ip;
+                webPtr->state.rej_auth = rej_auth;
+                webPtr->state.rej_replay = rej_replay;
+                pthread_mutex_unlock(&webPtr->state.mu);
+            }
             continue;
         }
 
@@ -244,6 +282,14 @@ int main(int argc, char **argv) {
             size_t pong_len = bt_udp_seal_packet(&crypto, pong, sizeof(pl));
             if (pong_len > 0) {
                 sendto(fd, pong, pong_len, 0, (struct sockaddr *)&src, srclen);
+            }
+            if (webPtr) {
+                char ipbuf[INET_ADDRSTRLEN] = {0};
+                inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
+                pthread_mutex_lock(&webPtr->state.mu);
+                webPtr->state.last_ping_ms = rx_web_now_ms();
+                strncpy(webPtr->state.sender_ip, ipbuf, sizeof(webPtr->state.sender_ip) - 1);
+                pthread_mutex_unlock(&webPtr->state.mu);
             }
             continue;
         }
@@ -362,6 +408,30 @@ int main(int argc, char **argv) {
         direct_audio_push(&player, samples, num_frames);
         rx_pkts++;
 
+        if (webPtr) {
+            rx_web_push_pcm(webPtr, samples, num_frames);
+            if ((rx_pkts & 7u) == 0u || rx_pkts == 1u) {
+                char ipbuf[INET_ADDRSTRLEN] = {0};
+                inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
+                pthread_mutex_lock(&webPtr->state.mu);
+                webPtr->state.streaming = 1;
+                webPtr->state.stream_id = cur_stream;
+                strncpy(webPtr->state.sender_ip, ipbuf, sizeof(webPtr->state.sender_ip) - 1);
+                webPtr->state.target_ms = player.target_total_ms;
+                webPtr->state.buf_target_ms = player.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+                webPtr->state.buf_fill_ms = player.ewma_fill * 1000.0 / DIRECT_SAMPLE_RATE;
+                webPtr->state.pll_rate = player.rate;
+                webPtr->state.rx_pkts = rx_pkts;
+                webPtr->state.underruns = player.underruns;
+                webPtr->state.overruns = player.overruns;
+                webPtr->state.drops = dropped_pkts;
+                webPtr->state.rej_ip = rej_ip;
+                webPtr->state.rej_auth = rej_auth;
+                webPtr->state.rej_replay = rej_replay;
+                pthread_mutex_unlock(&webPtr->state.mu);
+            }
+        }
+
         uint64_t now = direct_now_ms();
         if (now - last_stat_ms >= 10000) {
             last_stat_ms = now;
@@ -374,6 +444,7 @@ int main(int argc, char **argv) {
     }
 
     logf_ts("Shutting down bt_udp_rx...");
+    if (webPtr) rx_web_stop(webPtr);
     close(fd);
     direct_audio_shutdown(&player);
     return 0;
