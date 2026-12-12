@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread/qos.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/select.h>
@@ -84,6 +85,9 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
+    // Run UDP receive + ring-buffer feed at highest non-realtime macOS QoS
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
     DirectAudioPlayer player;
     int rc = direct_audio_init(&player, latency_ms, "Left-UDP");
     if (rc != 0) {
@@ -114,6 +118,7 @@ int main(int argc, char **argv) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     int rcvbuf = 262144;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    direct_udp_set_realtime_qos(fd);
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -263,6 +268,19 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        // Live latency update on an already-active stream: snap smoothly without AudioUnit restart
+        if ((flags & BT_UDP_FLAG_RESET) && stream_active && stream_id == cur_stream && num_frames == 0) {
+            last_seq = seq;
+            have_seq = 1;
+            if (target_ms_x10 >= 200 && target_ms_x10 <= 2000) {
+                direct_audio_set_target_ms_ex(&player, (double)target_ms_x10 / 10.0, 12.0, 1);
+                logf_ts("RX LATENCY SNAP stream=%u -> target=%.1f ms (buf=%.1f ms)",
+                        stream_id, player.target_total_ms,
+                        player.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE);
+            }
+            continue;
+        }
+
         // Start / reset stream on RESET flag or new stream_id
         if ((flags & BT_UDP_FLAG_RESET) || !stream_active || stream_id != cur_stream) {
             cur_stream = stream_id;
@@ -273,7 +291,7 @@ int main(int argc, char **argv) {
             dropped_pkts = 0;
             player.underruns = 0;
             player.overruns = 0;
-            if (target_ms_x10 >= 220 && target_ms_x10 <= 2000) {
+            if (target_ms_x10 >= 200 && target_ms_x10 <= 2000) {
                 direct_audio_set_target_ms(&player, (double)target_ms_x10 / 10.0);
             }
             direct_audio_prepare(&player);

@@ -98,6 +98,7 @@
 
     NSArray<NSArray<NSString *> *> *eqDefs = @[
         @[ @"Mini Boost", @"mini" ],
+        @[ @"Gaming",     @"gaming" ],
         @[ @"Warm",       @"warm" ],
         @[ @"Bass Cut",   @"basscut" ],
         @[ @"Voice",      @"vocal" ],

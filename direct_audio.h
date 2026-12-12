@@ -11,15 +11,29 @@
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <math.h>
+#include <netinet/ip.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
+
+// Prioritize real-time LAN audio packets (Voice service class + DSCP EF)
+static inline void direct_udp_set_realtime_qos(int fd) {
+    if (fd < 0) return;
+#ifdef SO_NET_SERVICE_TYPE
+    int svc = NET_SERVICE_TYPE_VO;
+    setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svc, sizeof(svc));
+#endif
+    int tos = 0xB8; // DSCP EF (Expedited Forwarding / low-latency audio)
+    setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+}
 
 #define DIRECT_SAMPLE_RATE  48000
 #define DIRECT_RING_FRAMES  32768u
@@ -203,6 +217,8 @@ typedef struct {
     _Atomic uint64_t read_idx;
     _Atomic int      unit_running;
     _Atomic uint64_t last_push_ms;
+    _Atomic uint32_t target_buf_frames_atomic;
+    _Atomic int      snap_requested;
 
     // Render-thread-only state (only touched by producer while AudioUnit is stopped)
     double   read_pos;
@@ -211,7 +227,14 @@ typedef struct {
     double   rate;
     int      playing;
     int      fade_in;
-    float    last_sample;
+    float    last_sampleL;
+    float    last_sampleR;
+    // Predictive Packet Loss Concealment (pitch-matched WSOLA/autocorrelation tail)
+    int      plc_active;
+    uint32_t plc_period;
+    uint32_t plc_phase;
+    uint32_t plc_samples;
+    uint64_t plc_base_idx;
     uint64_t underruns;
     uint64_t overruns;
     uint64_t render_calls;
@@ -226,10 +249,62 @@ typedef struct {
     UInt32   stream_latency_frames;
     UInt32   safety_offset_frames;
 
-    AudioUnit au;
-    int       initialized;
-    const char *label;
+    AudioUnit       au;
+    IOPMAssertionID sleep_assertion;
+    int             has_sleep_assertion;
+    int             initialized;
+    const char     *label;
 } DirectAudioPlayer;
+
+static inline void direct_audio_acquire_sleep_assertion(DirectAudioPlayer *p) {
+    if (p->has_sleep_assertion) return;
+    CFStringRef reason = CFSTR("mini-speakers real-time Bluetooth stereo playback");
+    if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep,
+                                    kIOPMAssertionLevelOn, reason,
+                                    &p->sleep_assertion) == kIOReturnSuccess) {
+        p->has_sleep_assertion = 1;
+    }
+}
+
+static inline void direct_audio_release_sleep_assertion(DirectAudioPlayer *p) {
+    if (!p->has_sleep_assertion) return;
+    IOPMAssertionRelease(p->sleep_assertion);
+    p->sleep_assertion = 0;
+    p->has_sleep_assertion = 0;
+}
+
+// Lightweight autocorrelation pitch detector over the recent ring buffer (~3 us, only runs on underrun)
+static inline uint32_t direct_audio_find_pitch(const DirectAudioPlayer *p, uint64_t base_idx) {
+    const uint32_t win = 96;
+    uint32_t bestLag = 160;
+    double bestScore = -1e9;
+    // Precompute reference window energy
+    double e0 = 1e-6;
+    for (uint32_t i = 0; i < win; i++) {
+        uint32_t idx = (uint32_t)((base_idx - win + i) & DIRECT_RING_MASK);
+        double s = 0.5 * ((double)p->ringL[idx] + (double)p->ringR[idx]);
+        e0 += s * s;
+    }
+    if (e0 < 1e4) return 160; // near silence
+
+    for (uint32_t lag = 48; lag <= 320; lag += 2) {
+        double corr = 0.0, e1 = 1e-6;
+        for (uint32_t i = 0; i < win; i += 2) {
+            uint32_t ia = (uint32_t)((base_idx - win + i) & DIRECT_RING_MASK);
+            uint32_t ib = (uint32_t)((base_idx - win - lag + i) & DIRECT_RING_MASK);
+            double a = 0.5 * ((double)p->ringL[ia] + (double)p->ringR[ia]);
+            double b = 0.5 * ((double)p->ringL[ib] + (double)p->ringR[ib]);
+            corr += a * b;
+            e1 += b * b;
+        }
+        double score = corr / sqrt(e0 * e1);
+        if (score > bestScore) {
+            bestScore = score;
+            bestLag = lag;
+        }
+    }
+    return bestLag;
+}
 
 static inline uint64_t direct_now_ms(void) {
     struct timespec ts;
@@ -251,8 +326,8 @@ static void direct_audio_query_hw_latency(DirectAudioPlayer *p) {
         return;
     }
 
-    // Request a low-latency 256-frame (~5.33 ms) hardware I/O buffer size
-    UInt32 wantBuf = 256;
+    // Request an ultra-low-latency 128-frame (~2.67 ms) hardware I/O buffer size
+    UInt32 wantBuf = 128;
     AudioObjectPropertyAddress bufAddr = {
         kAudioDevicePropertyBufferFrameSize,
         kAudioDevicePropertyScopeOutput,
@@ -261,12 +336,12 @@ static void direct_audio_query_hw_latency(DirectAudioPlayer *p) {
     sz = sizeof(wantBuf);
     AudioObjectSetPropertyData(dev, &bufAddr, 0, NULL, sz, &wantBuf);
 
-    UInt32 gotBuf = 256;
+    UInt32 gotBuf = 128;
     sz = sizeof(gotBuf);
     if (AudioObjectGetPropertyData(dev, &bufAddr, 0, NULL, &sz, &gotBuf) == noErr) {
         p->io_buffer_frames = gotBuf;
     } else {
-        p->io_buffer_frames = 256;
+        p->io_buffer_frames = 128;
     }
 
     UInt32 devLat = 0;
@@ -321,25 +396,36 @@ static void direct_audio_query_hw_latency(DirectAudioPlayer *p) {
                                     p->safety_offset_frames + p->io_buffer_frames);
 
     // Compute software ring-buffer target so total acoustic latency matches target_total_ms
-    // across different Mac mini generations (M4 vs M6), while keeping a safe floor for AAC bursts.
+    // across different Mac mini generations, while keeping a safe floor above one I/O callback.
     double totalFrames = p->target_total_ms * (DIRECT_SAMPLE_RATE / 1000.0);
     double bufFrames = totalFrames - p->hw_latency_frames;
-    double minSafe = 672.0; // 14 ms floor
+    double minSafe = 576.0; // 12 ms floor
     if (bufFrames < minSafe) bufFrames = minSafe;
     p->target_buf_frames = bufFrames;
     p->prefill_frames = bufFrames;
+    atomic_store_explicit(&p->target_buf_frames_atomic, (uint32_t)lrint(bufFrames), memory_order_release);
+}
+
+static inline double direct_audio_set_target_ms_ex(DirectAudioPlayer *p, double target_total_ms, double min_buf_ms, int snap) {
+    if (target_total_ms < 20.0) target_total_ms = 20.0;
+    if (target_total_ms > 200.0) target_total_ms = 200.0;
+    if (min_buf_ms < 12.0) min_buf_ms = 12.0;
+    double totalFrames = target_total_ms * (DIRECT_SAMPLE_RATE / 1000.0);
+    double bufFrames = totalFrames - p->hw_latency_frames;
+    double minSafe = min_buf_ms * (DIRECT_SAMPLE_RATE / 1000.0);
+    if (bufFrames < minSafe) bufFrames = minSafe;
+    p->target_buf_frames = bufFrames;
+    p->prefill_frames = bufFrames;
+    p->target_total_ms = (p->hw_latency_frames + bufFrames) * 1000.0 / DIRECT_SAMPLE_RATE;
+    atomic_store_explicit(&p->target_buf_frames_atomic, (uint32_t)lrint(bufFrames), memory_order_release);
+    if (snap) {
+        atomic_store_explicit(&p->snap_requested, 1, memory_order_release);
+    }
+    return p->target_total_ms;
 }
 
 static inline void direct_audio_set_target_ms(DirectAudioPlayer *p, double target_total_ms) {
-    if (target_total_ms < 22.0) target_total_ms = 22.0;
-    if (target_total_ms > 200.0) target_total_ms = 200.0;
-    p->target_total_ms = target_total_ms;
-    double totalFrames = p->target_total_ms * (DIRECT_SAMPLE_RATE / 1000.0);
-    double bufFrames = totalFrames - p->hw_latency_frames;
-    double minSafe = 672.0; // 14 ms floor
-    if (bufFrames < minSafe) bufFrames = minSafe;
-    p->target_buf_frames = bufFrames;
-    p->prefill_frames = bufFrames;
+    (void)direct_audio_set_target_ms_ex(p, target_total_ms, 12.0, 0);
 }
 
 static OSStatus direct_audio_render_cb(void *inRefCon,
@@ -359,56 +445,164 @@ static OSStatus direct_audio_render_cb(void *inRefCon,
 
     uint64_t w = atomic_load_explicit(&p->write_idx, memory_order_acquire);
     double avail = (double)w - p->read_pos;
+    double targetBuf = (double)atomic_load_explicit(&p->target_buf_frames_atomic, memory_order_acquire);
+    if (targetBuf < 576.0) targetBuf = p->target_buf_frames;
+
+    if (atomic_exchange_explicit(&p->snap_requested, 0, memory_order_acq_rel)) {
+        if (p->playing) {
+            if (avail > targetBuf + 240.0) {
+                // Latency lowered: jump ahead immediately with a 1.3 ms click-free fade-in
+                p->read_pos = (double)w - targetBuf;
+                avail = targetBuf;
+                p->ewma_fill = targetBuf;
+                p->integ = 0.0;
+                p->rate = 1.0;
+                p->fade_in = 0;
+                p->plc_active = 0;
+            } else if (avail + 240.0 < targetBuf) {
+                // Latency raised: smoothly ramp to silence and prefill to new target
+                p->playing = 0;
+                p->plc_active = 0;
+                p->ewma_fill = targetBuf;
+                p->integ = 0.0;
+                p->rate = 1.0;
+                float sL = p->last_sampleL, sR = p->last_sampleR;
+                for (UInt32 i = 0; i < inNumberFrames; i++) {
+                    float r = (i < 32) ? (1.0f - (float)i / 32.0f) : 0.0f;
+                    out[i * 2]     = sL * r;
+                    out[i * 2 + 1] = sR * r;
+                }
+                p->last_sampleL = 0.0f;
+                p->last_sampleR = 0.0f;
+                return noErr;
+            }
+        }
+    }
 
     if (!p->playing) {
-        if (avail >= p->prefill_frames) {
+        if (avail >= targetBuf) {
             // If we somehow accumulated way more than target before starting, snap to target
-            if (avail > p->target_buf_frames + 1440.0) {
-                p->read_pos = (double)w - p->target_buf_frames;
-                avail = p->target_buf_frames;
+            if (avail > targetBuf + 1440.0) {
+                p->read_pos = (double)w - targetBuf;
+                avail = targetBuf;
             }
             p->playing = 1;
+            p->plc_active = 0;
             p->fade_in = 0;
             p->ewma_fill = avail;
             p->integ = 0.0;
             p->rate = 1.0;
         } else {
             memset(out, 0, (size_t)inNumberFrames * 2 * sizeof(float));
-            p->last_sample = 0.0f;
+            p->last_sampleL = 0.0f;
+            p->last_sampleR = 0.0f;
             return noErr;
         }
     }
 
-    // Underrun check (need enough samples for max rate 1.003 + interpolation neighbor)
+    // Underrun / Predictive PLC handling
     double need = (double)inNumberFrames * 1.003 + 4.0;
+    double fastResume = targetBuf < 672.0 ? targetBuf : 672.0; // resume after 14 ms instead of full 65 ms!
+    if (p->plc_active) {
+        if (avail >= fastResume && avail >= need) {
+            // Audio burst arrived! Seamlessly crossfade back to real stream
+            p->plc_active = 0;
+            p->fade_in = 0;
+            p->ewma_fill = avail;
+            p->integ = 0.0;
+            p->rate = 0.998; // gently rebuild full target cushion
+        } else if (p->plc_samples >= 1440u) {
+            // Sustained silence (> 30 ms without new audio) -> real pause/stop, return to full prefill
+            p->plc_active = 0;
+            p->playing = 0;
+            p->read_pos = (double)w;
+            atomic_store_explicit(&p->read_idx, w, memory_order_release);
+            memset(out, 0, (size_t)inNumberFrames * 2 * sizeof(float));
+            p->last_sampleL = 0.0f;
+            p->last_sampleR = 0.0f;
+            return noErr;
+        } else {
+            // Continue pitch-matched decaying waveform synthesis (zero-click gap concealment)
+            float curL = p->last_sampleL, curR = p->last_sampleR;
+            for (UInt32 i = 0; i < inNumberFrames; i++) {
+                uint32_t offset = p->plc_phase % p->plc_period;
+                uint32_t idx = (uint32_t)((p->plc_base_idx - p->plc_period + offset) & DIRECT_RING_MASK);
+                float decay = expf(-(float)p->plc_samples / 576.0f); // ~12 ms smooth decay constant
+                float sL = (float)p->ringL[idx] * (1.0f / 32768.0f) * decay;
+                float sR = (float)p->ringR[idx] * (1.0f / 32768.0f) * decay;
+                out[i * 2]     = sL;
+                out[i * 2 + 1] = sR;
+                curL = sL; curR = sR;
+                p->plc_phase++;
+                p->plc_samples++;
+            }
+            p->last_sampleL = curL;
+            p->last_sampleR = curR;
+            return noErr;
+        }
+    }
+
     if (avail < need) {
         p->underruns++;
+        uint64_t base = (uint64_t)p->read_pos;
+        if (base >= 512u) {
+            p->plc_active = 1;
+            p->plc_base_idx = base;
+            p->plc_period = direct_audio_find_pitch(p, base);
+            p->plc_phase = 0;
+            p->plc_samples = 0;
+            p->read_pos = (double)w;
+            atomic_store_explicit(&p->read_idx, w, memory_order_release);
+            // Smooth 16-sample blend from last_sample into pitch-matched PLC synthesis
+            float startL = p->last_sampleL, startR = p->last_sampleR;
+            float curL = startL, curR = startR;
+            for (UInt32 i = 0; i < inNumberFrames; i++) {
+                uint32_t offset = p->plc_phase % p->plc_period;
+                uint32_t idx = (uint32_t)((p->plc_base_idx - p->plc_period + offset) & DIRECT_RING_MASK);
+                float decay = expf(-(float)p->plc_samples / 576.0f);
+                float sL = (float)p->ringL[idx] * (1.0f / 32768.0f) * decay;
+                float sR = (float)p->ringR[idx] * (1.0f / 32768.0f) * decay;
+                if (i < 16) {
+                    float t = (float)i / 16.0f;
+                    sL = startL * (1.0f - t) + sL * t;
+                    sR = startR * (1.0f - t) + sR * t;
+                }
+                out[i * 2]     = sL;
+                out[i * 2 + 1] = sR;
+                curL = sL; curR = sR;
+                p->plc_phase++;
+                p->plc_samples++;
+            }
+            p->last_sampleL = curL;
+            p->last_sampleR = curR;
+            return noErr;
+        }
         p->playing = 0;
         p->read_pos = (double)w;
         atomic_store_explicit(&p->read_idx, w, memory_order_release);
-        // Smooth 32-sample ramp from last_sample to 0 to avoid an audible click
-        float s = p->last_sample;
+        float sL = p->last_sampleL, sR = p->last_sampleR;
         for (UInt32 i = 0; i < inNumberFrames; i++) {
-            float v = (i < 32) ? (s * (1.0f - (float)i / 32.0f)) : 0.0f;
-            out[i * 2]     = v;
-            out[i * 2 + 1] = v;
+            float r = (i < 32) ? (1.0f - (float)i / 32.0f) : 0.0f;
+            out[i * 2]     = sL * r;
+            out[i * 2 + 1] = sR * r;
         }
-        p->last_sample = 0.0f;
+        p->last_sampleL = 0.0f;
+        p->last_sampleR = 0.0f;
         return noErr;
     }
 
     // Overrun protection: if buffer grew > 75 ms above target, snap back cleanly
-    if (avail > p->target_buf_frames + 3600.0) {
+    if (avail > targetBuf + 3600.0) {
         p->overruns++;
-        p->read_pos = (double)w - p->target_buf_frames;
-        p->ewma_fill = p->target_buf_frames;
+        p->read_pos = (double)w - targetBuf;
+        p->ewma_fill = targetBuf;
         p->fade_in = 0;
-        avail = p->target_buf_frames;
+        avail = targetBuf;
     }
 
-    // Smooth buffer-fill PI PLL (~1.0s EWMA filters out 21.3ms AAC burst sawtooth completely)
+    // Smooth buffer-fill PI PLL (~1.0s EWMA filters out packet burst sawtooth cleanly)
     p->ewma_fill += 0.006 * (avail - p->ewma_fill);
-    double err = p->ewma_fill - p->target_buf_frames;
+    double err = p->ewma_fill - targetBuf;
     p->integ += err * 1.5e-8;
     if (p->integ > 0.001)  p->integ = 0.001;
     if (p->integ < -0.001) p->integ = -0.001;
@@ -418,7 +612,7 @@ static OSStatus direct_audio_render_cb(void *inRefCon,
     if (rate < 0.998) rate = 0.998;
     p->rate = rate;
 
-    float last = 0.0f;
+    float lastL = p->last_sampleL, lastR = p->last_sampleR;
     for (UInt32 i = 0; i < inNumberFrames; i++) {
         uint64_t idx0 = (uint64_t)p->read_pos;
         double frac = p->read_pos - (double)idx0;
@@ -432,16 +626,18 @@ static OSStatus direct_audio_render_cb(void *inRefCon,
         float sR = r0 + (float)frac * (r1 - r0);
         if (p->fade_in < 64) {
             float ramp = (float)p->fade_in / 64.0f;
-            sL *= ramp;
-            sR *= ramp;
+            sL = p->last_sampleL * (1.0f - ramp) + sL * ramp;
+            sR = p->last_sampleR * (1.0f - ramp) + sR * ramp;
             p->fade_in++;
         }
         out[i * 2]     = sL;
         out[i * 2 + 1] = sR;
-        last = 0.5f * (sL + sR);
+        lastL = sL;
+        lastR = sR;
         p->read_pos += rate;
     }
-    p->last_sample = last;
+    p->last_sampleL = lastL;
+    p->last_sampleR = lastR;
     atomic_store_explicit(&p->read_idx, (uint64_t)p->read_pos, memory_order_release);
     return noErr;
 }
@@ -513,11 +709,14 @@ static void direct_audio_stop(DirectAudioPlayer *p) {
         atomic_store_explicit(&p->unit_running, 0, memory_order_release);
     }
     p->playing = 0;
+    p->plc_active = 0;
     p->read_pos = 0.0;
     p->ewma_fill = p->target_buf_frames;
     p->integ = 0.0;
     p->rate = 1.0;
-    p->last_sample = 0.0f;
+    p->last_sampleL = 0.0f;
+    p->last_sampleR = 0.0f;
+    direct_audio_release_sleep_assertion(p);
     atomic_store_explicit(&p->write_idx, 0, memory_order_release);
     atomic_store_explicit(&p->read_idx, 0, memory_order_release);
 }
@@ -527,6 +726,7 @@ static void direct_audio_stop(DirectAudioPlayer *p) {
 static void direct_audio_prepare(DirectAudioPlayer *p) {
     if (!p->initialized) return;
     direct_audio_stop(p);
+    direct_audio_acquire_sleep_assertion(p);
     atomic_store_explicit(&p->last_push_ms, direct_now_ms(), memory_order_release);
     if (AudioOutputUnitStart(p->au) == noErr) {
         atomic_store_explicit(&p->unit_running, 1, memory_order_release);

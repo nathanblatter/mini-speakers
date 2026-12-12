@@ -339,6 +339,7 @@ static const char *WEB_UI_HTML =
 "<div style='font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em'>Speaker EQ Preset</div>"
 "<div class='pills' id='eq-pills'>"
 "<button class='pill' data-eq='mini' onclick=\"setEq('mini')\">Mini Boost</button>"
+"<button class='pill' data-eq='gaming' onclick=\"setEq('gaming')\">Gaming</button>"
 "<button class='pill' data-eq='warm' onclick=\"setEq('warm')\">Warm</button>"
 "<button class='pill' data-eq='basscut' onclick=\"setEq('basscut')\">Bass Cut</button>"
 "<button class='pill' data-eq='vocal' onclick=\"setEq('vocal')\">Vocal</button>"

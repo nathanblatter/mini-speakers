@@ -341,6 +341,7 @@ static int direct_stereo_init(DirectStereoOutput *d, const char *peer_host, int 
             if (d->udp_fd >= 0) {
                 int sndbuf = 262144;
                 setsockopt(d->udp_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+                direct_udp_set_realtime_qos(d->udp_fd);
                 memcpy(&d->peer_addr, res->ai_addr, sizeof(d->peer_addr));
                 d->has_peer = 1;
                 char ipbuf[INET_ADDRSTRLEN] = {0};
@@ -514,10 +515,20 @@ typedef struct {
 } Biquad;
 
 typedef struct {
-    Biquad hpf;      // 125 Hz high-pass (clears sub-bass rattle/distortion)
-    Biquad warmth;   // 210 Hz +2.5 dB peaking (low-mid punch)
-    Biquad debox;    // 1100 Hz -2.5 dB peaking (removes boxy mini honk)
-    Biquad air;      // 6000 Hz +2.0 dB high-shelf (vocal/treble clarity)
+    Biquad hpf;      // High-pass (protects tiny speakers from sub-bass excursion)
+    Biquad warmth;   // Low-mid punch peaking EQ
+    Biquad debox;    // Midrange de-boxiness cut
+    Biquad air;      // High-shelf presence / air
+    // Psychoacoustic Virtual Bass (missing-fundamental 2nd/3rd harmonic synthesis, 0 ms lag)
+    Biquad sub_hpf;  // 38 Hz HPF (strips DC/infrasonic before harmonic synthesis)
+    Biquad sub_lpf;  // 115 Hz LPF (extracts sub-bass Mac mini drivers cannot reproduce)
+    Biquad harm_bpf; // 185 Hz BPF (isolates warm 120-260 Hz harmonics & strips DC)
+    // Mid/Side Stereo Widening (widens >300 Hz while keeping bass mono-centered, 0 ms lag)
+    Biquad side_hpf; // 300 Hz HPF on Side channel
+    double vbass_mix;
+    double stereo_width;
+    double comp_env; // Smooth RMS/peak envelope for gentle dynamic leveling
+    int comp_enabled;
     int enabled;
 } MiniSpeakerEQ;
 
@@ -530,6 +541,32 @@ static void biquad_set_hpf(Biquad *q, double fs, double fc, double Q) {
     q->b0 = ((1.0 + cw) * 0.5) / a0;
     q->b1 = (-(1.0 + cw)) / a0;
     q->b2 = ((1.0 + cw) * 0.5) / a0;
+    q->a1 = (-2.0 * cw) / a0;
+    q->a2 = (1.0 - alpha) / a0;
+}
+
+static void biquad_set_lpf(Biquad *q, double fs, double fc, double Q) {
+    memset(q, 0, sizeof(*q));
+    double w0 = 2.0 * M_PI * fc / fs;
+    double cw = cos(w0), sw = sin(w0);
+    double alpha = sw / (2.0 * Q);
+    double a0 = 1.0 + alpha;
+    q->b0 = ((1.0 - cw) * 0.5) / a0;
+    q->b1 = (1.0 - cw) / a0;
+    q->b2 = ((1.0 - cw) * 0.5) / a0;
+    q->a1 = (-2.0 * cw) / a0;
+    q->a2 = (1.0 - alpha) / a0;
+}
+
+static void biquad_set_bpf(Biquad *q, double fs, double fc, double Q) {
+    memset(q, 0, sizeof(*q));
+    double w0 = 2.0 * M_PI * fc / fs;
+    double cw = cos(w0), sw = sin(w0);
+    double alpha = sw / (2.0 * Q);
+    double a0 = 1.0 + alpha;
+    q->b0 = alpha / a0;
+    q->b1 = 0.0;
+    q->b2 = -alpha / a0;
     q->a1 = (-2.0 * cw) / a0;
     q->a2 = (1.0 - alpha) / a0;
 }
@@ -571,32 +608,62 @@ static inline double biquad_step(Biquad *q, int ch, double x) {
 }
 
 static void mini_eq_set_preset(MiniSpeakerEQ *eq, const char *preset) {
+    eq->comp_env = 0.0;
+    biquad_set_hpf(&eq->sub_hpf, OUT_SAMPLE_RATE, 38.0, 0.707);
+    biquad_set_lpf(&eq->sub_lpf, OUT_SAMPLE_RATE, 115.0, 0.707);
+    biquad_set_bpf(&eq->harm_bpf, OUT_SAMPLE_RATE, 185.0, 0.85);
+    biquad_set_hpf(&eq->side_hpf, OUT_SAMPLE_RATE, 300.0, 0.707);
+
     if (!preset || strcmp(preset, "mini") == 0) {
         eq->enabled = 1;
-        biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 125.0, 0.707);
+        biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 120.0, 0.707);
         biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 210.0, 1.1, 2.5);
         biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1100.0, 1.2, -2.5);
         biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 6000.0, 0.7, 2.0);
+        eq->vbass_mix = 0.28;
+        eq->stereo_width = 1.18;
+        eq->comp_enabled = 1;
+    } else if (strcmp(preset, "gaming") == 0) {
+        eq->enabled = 1;
+        biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 115.0, 0.707);
+        biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 200.0, 1.0, 3.0);
+        biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1050.0, 1.2, -3.0);
+        biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 4500.0, 0.7, 2.8);
+        eq->vbass_mix = 0.36;
+        eq->stereo_width = 1.30;
+        eq->comp_enabled = 1;
     } else if (strcmp(preset, "warm") == 0) {
         eq->enabled = 1;
         biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 100.0, 0.707);
         biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 190.0, 1.0, 4.0);
         biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1200.0, 1.2, -1.5);
         biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 6000.0, 0.7, 0.5);
+        eq->vbass_mix = 0.34;
+        eq->stereo_width = 1.12;
+        eq->comp_enabled = 1;
     } else if (strcmp(preset, "basscut") == 0) {
         eq->enabled = 1;
         biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 190.0, 0.707);
         biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 240.0, 1.0, -3.0);
         biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 1100.0, 1.2, -1.5);
         biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 5500.0, 0.7, 2.0);
+        eq->vbass_mix = 0.0;
+        eq->stereo_width = 1.08;
+        eq->comp_enabled = 1;
     } else if (strcmp(preset, "vocal") == 0) {
         eq->enabled = 1;
         biquad_set_hpf(&eq->hpf, OUT_SAMPLE_RATE, 150.0, 0.707);
         biquad_set_peak(&eq->warmth, OUT_SAMPLE_RATE, 250.0, 1.0, 0.5);
         biquad_set_peak(&eq->debox, OUT_SAMPLE_RATE, 2500.0, 1.1, 2.5);
         biquad_set_highshelf(&eq->air, OUT_SAMPLE_RATE, 6000.0, 0.7, 2.5);
+        eq->vbass_mix = 0.12;
+        eq->stereo_width = 1.05;
+        eq->comp_enabled = 1;
     } else {
-        eq->enabled = 0; // "flat"
+        eq->enabled = 0; // "flat" (pure bit-exact bypass)
+        eq->vbass_mix = 0.0;
+        eq->stereo_width = 1.0;
+        eq->comp_enabled = 0;
     }
 }
 
@@ -620,15 +687,65 @@ static inline int16_t soft_limit_s16(double x) {
 
 static void mini_eq_process(MiniSpeakerEQ *eq, int16_t *interleaved, int num_samples) {
     if (!eq->enabled) return;
+    // Smooth attack (~1.5 ms) / release (~90 ms) coefficients at 48 kHz
+    const double atk = 0.014;
+    const double rel = 0.00023;
+    const double comp_thresh = 0.55;
+    const double comp_ratio = 2.2;
+    const double comp_makeup = 1.07;
+
     for (int i = 0; i < num_samples; i++) {
-        for (int ch = 0; ch < 2; ch++) {
-            double x = (double)interleaved[i * 2 + ch] / 32768.0;
-            x = biquad_step(&eq->hpf, ch, x);
-            x = biquad_step(&eq->warmth, ch, x);
-            x = biquad_step(&eq->debox, ch, x);
-            x = biquad_step(&eq->air, ch, x);
-            interleaved[i * 2 + ch] = soft_limit_s16(x);
+        double inL = (double)interleaved[i * 2] / 32768.0;
+        double inR = (double)interleaved[i * 2 + 1] / 32768.0;
+
+        // 1. Psychoacoustic Virtual Sub-Bass (synthesize 120-260 Hz harmonics from 38-115 Hz sub)
+        double vbass = 0.0;
+        if (eq->vbass_mix > 0.001) {
+            double subIn = 0.5 * (inL + inR);
+            double sub = biquad_step(&eq->sub_lpf, 0, biquad_step(&eq->sub_hpf, 0, subIn));
+            double harmRaw = fabs(sub) * 0.75 + (tanh(sub * 2.5) - sub) * 0.35;
+            vbass = biquad_step(&eq->harm_bpf, 0, harmRaw) * eq->vbass_mix;
         }
+
+        // 2. 4-band Mac mini speaker biquad EQ
+        double yL = biquad_step(&eq->hpf, 0, inL) + vbass;
+        yL = biquad_step(&eq->warmth, 0, yL);
+        yL = biquad_step(&eq->debox, 0, yL);
+        yL = biquad_step(&eq->air, 0, yL);
+
+        double yR = biquad_step(&eq->hpf, 1, inR) + vbass;
+        yR = biquad_step(&eq->warmth, 1, yR);
+        yR = biquad_step(&eq->debox, 1, yR);
+        yR = biquad_step(&eq->air, 1, yR);
+
+        // 3. Mid/Side stereo widening above 300 Hz (keeps bass centered & tight)
+        if (eq->stereo_width > 1.001) {
+            double mid = 0.5 * (yL + yR);
+            double side = 0.5 * (yL - yR);
+            double sideHi = biquad_step(&eq->side_hpf, 0, side);
+            double sideLo = side - sideHi;
+            double sideOut = sideLo + sideHi * eq->stereo_width;
+            yL = mid + sideOut;
+            yR = mid - sideOut;
+        }
+
+        // 4. Stereo-linked smooth dynamic compressor + soft peak limiter
+        if (eq->comp_enabled) {
+            double peak = fabs(yL) > fabs(yR) ? fabs(yL) : fabs(yR);
+            double coeff = (peak > eq->comp_env) ? atk : rel;
+            eq->comp_env += coeff * (peak - eq->comp_env);
+            double gain = comp_makeup;
+            if (eq->comp_env > comp_thresh) {
+                double over = eq->comp_env / comp_thresh;
+                double targetOver = pow(over, 1.0 / comp_ratio);
+                gain *= (targetOver / over);
+            }
+            yL *= gain;
+            yR *= gain;
+        }
+
+        interleaved[i * 2]     = soft_limit_s16(yL);
+        interleaved[i * 2 + 1] = soft_limit_s16(yR);
     }
 }
 
@@ -1093,9 +1210,22 @@ static NSDictionary *sdpUint(int size, int value) {
 @property (nonatomic, assign) uint8_t avrcpCtrlTx;
 @property (nonatomic, strong) NSMutableData *avrcpElemReasm;
 @property (nonatomic, assign) int avrcpPlayStatus; // 0=stopped, 1=playing, 2=paused
+@property (nonatomic, assign) BOOL peerSupportsAvrcpMedia;
+@property (nonatomic, assign) int avrcpUnansweredPolls;
 @property (nonatomic, strong) NSString *eqPresetName;
+@property (nonatomic, assign) BOOL userSetEq;
 @property (nonatomic, assign) BOOL userSetLatency;
 @property (nonatomic, assign) double defaultLatencyMs;
+@property (nonatomic, copy) NSString *connectedDeviceName;
+@property (nonatomic, copy) NSString *connectedDeviceAddr;
+@property (nonatomic, assign) BOOL peerIsGamingConsole;
+@property (nonatomic, assign) BOOL peerHasDelayReport;
+@property (nonatomic, strong) id<NSObject> rtActivity;
+@property (nonatomic, assign) uint64_t lastMediaRecvMs;
+@property (nonatomic, assign) uint64_t jitterWinStartMs;
+@property (nonatomic, assign) double jitterWinMaxGapMs;
+@property (nonatomic, assign) int jitterCalmWindows;
+@property (nonatomic, assign) uint64_t jitterLastUnderruns;
 @property (nonatomic, assign) WebUiServer *webUi;
 @property (nonatomic, strong) NSMutableData *sigReasmBuf;
 @property (nonatomic, assign) int activeSeid;
@@ -1117,8 +1247,14 @@ static NSDictionary *sdpUint(int size, int value) {
 @property (nonatomic, assign) uint8_t rtpPT;
 @property (nonatomic, assign) uint16_t rtpExpectedSeq;
 @property (nonatomic, assign) uint32_t rtpSSRC;
-- (void)handleIncomingSocketFD:(int)fd psm:(uint16_t)psm cid:(uint16_t)cid outMTU:(uint16_t)outMTU;
+- (void)handleIncomingSocketFD:(int)fd psm:(uint16_t)psm cid:(uint16_t)cid outMTU:(uint16_t)outMTU peerName:(NSString *)peerName peerAddr:(NSString *)peerAddr;
 @end
+
+static BOOL is_gaming_console_name(NSString *name) {
+    if (!name || name.length == 0) return NO;
+    return ([name rangeOfString:@"Switch" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [name rangeOfString:@"Nintendo" options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
 
 static A2DPSink *g_sink = nil;
 
@@ -1131,7 +1267,9 @@ static A2DPSink *g_sink = nil;
                        sbcOnly:(BOOL)sbcOnly
                      eqEnabled:(BOOL)eqEnabled {
     if ((self = [super init])) {
-        _avdtpQueue = dispatch_queue_create("bt.a2dp.sink", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        _avdtpQueue = dispatch_queue_create("bt.a2dp.sink", qattr);
         _sockets = [NSMutableArray array];
         _sigReasmBuf = [NSMutableData data];
         _avrcpElemReasm = [NSMutableData data];
@@ -1145,9 +1283,37 @@ static A2DPSink *g_sink = nil;
         _activeSeid = 0;
         _avrcpVolume = 64; // ~50% initial reported to AVRCP
         _avrcpPlayStatus = 0;
+        _peerSupportsAvrcpMedia = YES;
+        _avrcpUnansweredPolls = 0;
         memset(&_decoder, 0, sizeof(_decoder));
     }
     return self;
+}
+
+- (void)updateConnectedPeerName:(NSString *)name addr:(NSString *)addr {
+    if (addr.length > 0) {
+        self.connectedDeviceAddr = addr;
+    }
+    if (name.length > 0) {
+        BOOL changed = (!self.connectedDeviceName || ![self.connectedDeviceName isEqualToString:name]);
+        self.connectedDeviceName = name;
+        self.peerIsGamingConsole = is_gaming_console_name(name);
+        if (self.peerIsGamingConsole) {
+            self.peerSupportsAvrcpMedia = NO;
+        }
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            strncpy(self.webUi->state.device_name, [name UTF8String], sizeof(self.webUi->state.device_name) - 1);
+            self.webUi->state.device_name[sizeof(self.webUi->state.device_name) - 1] = '\0';
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
+        if (changed) {
+            logmsg(@"Connected Bluetooth audio source: \"%@\"%@%s",
+                   name,
+                   self.connectedDeviceAddr.length > 0 ? [NSString stringWithFormat:@" (%@)", self.connectedDeviceAddr] : @"",
+                   self.peerIsGamingConsole ? " [Gaming Console: SBC ultra-low-latency mode]" : "");
+        }
+    }
 }
 
 - (void)onBluetoothDeviceConnected:(IOBluetoothUserNotification *)note device:(IOBluetoothDevice *)dev {
@@ -1156,6 +1322,15 @@ static A2DPSink *g_sink = nil;
     NSUInteger svcCount = dev.services.count;
     logmsg(@"ACL connected: \"%@\" (%@) cached_services=%lu",
            dev.name ?: @"?", dev.addressString ?: @"?", (unsigned long)svcCount);
+    if (dev.deviceClassMajor != 5 && dev.name.length > 0) {
+        NSString *devName = [dev.name copy];
+        NSString *devAddr = [dev.addressString copy];
+        dispatch_async(self.avdtpQueue, ^{
+            if (!self.connectedDeviceName.length) {
+                [self updateConnectedPeerName:devName addr:devAddr];
+            }
+        });
+    }
     // macOS bluetoothd drops incoming L2CAP PSM 0x19 ("Can't find service UUID associated with psm:0x19")
     // if it has 0 cached SDP records for the remote device (common on Nintendo Switch!).
     // Trigger an immediate SDP query so bluetoothd caches A2DP Source (0x110A) right away.
@@ -1168,37 +1343,64 @@ static A2DPSink *g_sink = nil;
 
 - (void)refreshConnectedDeviceName {
     NSString *found = nil;
-    for (IOBluetoothDevice *dev in [IOBluetoothDevice pairedDevices]) {
-        if (![dev isConnected]) continue;
-        // Skip HID peripherals (keyboards/mice, major class 5) when picking the audio source
-        if (dev.deviceClassMajor == 5) continue;
-        if (dev.name.length > 0) {
-            found = dev.name;
-            break;
+    NSString *foundAddr = nil;
+    if (self.connectedDeviceAddr.length > 0) {
+        IOBluetoothDevice *byAddr = [IOBluetoothDevice deviceWithAddressString:self.connectedDeviceAddr];
+        if (byAddr && byAddr.name.length > 0) {
+            found = byAddr.name;
+            foundAddr = byAddr.addressString;
+        }
+    }
+    if (!found) {
+        for (IOBluetoothDevice *dev in [IOBluetoothDevice pairedDevices]) {
+            if (![dev isConnected]) continue;
+            // Skip HID peripherals (keyboards/mice, major class 5) when picking the audio source
+            if (dev.deviceClassMajor == 5) continue;
+            if (dev.name.length > 0) {
+                found = dev.name;
+                foundAddr = dev.addressString;
+                break;
+            }
         }
     }
     if (!found) {
         for (IOBluetoothDevice *dev in [IOBluetoothDevice pairedDevices]) {
             if ([dev isConnected] && dev.name.length > 0) {
                 found = dev.name;
+                foundAddr = dev.addressString;
                 break;
             }
         }
     }
-    if (self.webUi && self.webUi->running) {
-        pthread_mutex_lock(&self.webUi->state.mu);
-        if (found) {
-            strncpy(self.webUi->state.device_name, [found UTF8String], sizeof(self.webUi->state.device_name) - 1);
-            self.webUi->state.device_name[sizeof(self.webUi->state.device_name) - 1] = '\0';
-        }
-        pthread_mutex_unlock(&self.webUi->state.mu);
-    }
     if (found) {
-        logmsg(@"Connected Bluetooth audio source: \"%@\"", found);
+        [self updateConnectedPeerName:found addr:foundAddr];
     }
 }
 
+- (void)beginRealtimeActivity {
+    if (self.rtActivity) return;
+    self.rtActivity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityLatencyCritical | NSActivityUserInitiated)
+                          reason:@"Bluetooth A2DP Real-Time Stereo Audio"];
+}
+
+- (void)endRealtimeActivity {
+    if (!self.rtActivity) return;
+    [[NSProcessInfo processInfo] endActivity:self.rtActivity];
+    self.rtActivity = nil;
+}
+
+- (void)resetAdaptiveJitter {
+    self.lastMediaRecvMs = 0;
+    self.jitterWinStartMs = 0;
+    self.jitterWinMaxGapMs = 0.0;
+    self.jitterCalmWindows = 0;
+    self.jitterLastUnderruns = self.directOut ? self.directOut->localR.underruns : 0;
+}
+
 - (void)flushOutputs {
+    [self beginRealtimeActivity];
+    [self resetAdaptiveJitter];
     if (self.directOut) {
         direct_stereo_start(self.directOut);
     } else {
@@ -1208,6 +1410,7 @@ static A2DPSink *g_sink = nil;
 }
 
 - (void)disconnectOutputs {
+    [self endRealtimeActivity];
     if (self.directOut) {
         direct_stereo_stop(self.directOut);
     } else {
@@ -1266,6 +1469,14 @@ static A2DPSink *g_sink = nil;
         self.streaming = NO;
         self.streamOpen = NO;
         self.activeSeid = 0;
+        self.userSetLatency = NO;
+        self.userSetEq = NO;
+        self.peerHasDelayReport = NO;
+        self.connectedDeviceName = nil;
+        self.connectedDeviceAddr = nil;
+        self.peerIsGamingConsole = NO;
+        self.peerSupportsAvrcpMedia = YES;
+        self.avrcpUnansweredPolls = 0;
         decoder_close(&_decoder);
         [self disconnectOutputs];
         if (self.directOut) {
@@ -1287,22 +1498,29 @@ static A2DPSink *g_sink = nil;
     [self.sockets removeObject:sock];
 }
 
-- (void)handleIncomingSocketFD:(int)fd psm:(uint16_t)psm cid:(uint16_t)cid outMTU:(uint16_t)outMTU {
+- (void)handleIncomingSocketFD:(int)fd psm:(uint16_t)psm cid:(uint16_t)cid outMTU:(uint16_t)outMTU peerName:(NSString *)peerName peerAddr:(NSString *)peerAddr {
     int soType = -1;
     socklen_t optLen = sizeof(soType);
     if (fd >= 0) getsockopt(fd, SOL_SOCKET, SO_TYPE, &soType, &optLen);
 
-    logmsg(@"INCOMING L2CAP SOCKET! psm=0x%04x cid=0x%04x outMTU=%u fd=%d so_type=%d",
-           psm, cid, outMTU, fd, soType);
+    logmsg(@"INCOMING L2CAP SOCKET! psm=0x%04x cid=0x%04x outMTU=%u fd=%d so_type=%d peer=\"%@\" (%@)",
+           psm, cid, outMTU, fd, soType, peerName ?: @"?", peerAddr ?: @"?");
 
     if ((psm != AVDTP_PSM && psm != AVCTP_PSM) || fd < 0) {
         if (fd >= 0) close(fd);
         return;
     }
 
+    NSString *pNameCopy = [peerName copy];
+    NSString *pAddrCopy = [peerAddr copy];
+
     dispatch_async(self.avdtpQueue, ^{
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+        if (pNameCopy.length > 0 || pAddrCopy.length > 0) {
+            [self updateConnectedPeerName:pNameCopy addr:pAddrCopy];
+        }
 
         SinkL2CAPSocket *sock = [[SinkL2CAPSocket alloc] init];
         sock.psm = psm;
@@ -1315,26 +1533,35 @@ static A2DPSink *g_sink = nil;
             sock.isMedia = NO;
             self.avrcpSock = sock;
             self.avrcpVolNotifyPending = NO;
+            self.avrcpUnansweredPolls = 0;
+            self.peerSupportsAvrcpMedia = !self.peerIsGamingConsole;
             if (self.webUi && self.webUi->running) {
                 pthread_mutex_lock(&self.webUi->state.mu);
                 self.webUi->state.avrcp_connected = 1;
                 pthread_mutex_unlock(&self.webUi->state.mu);
             }
-            logmsg(@"  -> Assigned cid=0x%04x (fd=%d) as AVRCP CONTROL channel (PSM 0x0017)", cid, fd);
-            // After a short delay for peer setup, subscribe to Now Playing & Play Status updates
-            __weak typeof(self) weakAvrcp = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), self.avdtpQueue, ^{
-                __strong typeof(weakAvrcp) s = weakAvrcp;
-                if (!s || !s.avrcpSock) return;
-                [s sendAvrcpRegisterNotification:0x01]; // EVENT_PLAYBACK_STATUS_CHANGED
-                [s sendAvrcpRegisterNotification:0x02]; // EVENT_TRACK_CHANGED
-                [s sendAvrcpGetElementAttributes];
-                [s sendAvrcpGetPlayStatus];
-            });
+            logmsg(@"  -> Assigned cid=0x%04x (fd=%d) as AVRCP CONTROL channel (PSM 0x0017)%s",
+                   cid, fd, self.peerSupportsAvrcpMedia ? "" : " [media polling disabled for gaming console]");
+            if (self.peerSupportsAvrcpMedia) {
+                // After a short delay for peer setup, subscribe to Now Playing & Play Status updates
+                __weak typeof(self) weakAvrcp = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), self.avdtpQueue, ^{
+                    __strong typeof(weakAvrcp) s = weakAvrcp;
+                    if (!s || !s.avrcpSock || !s.peerSupportsAvrcpMedia) return;
+                    [s sendAvrcpRegisterNotification:0x01]; // EVENT_PLAYBACK_STATUS_CHANGED
+                    [s sendAvrcpRegisterNotification:0x02]; // EVENT_TRACK_CHANGED
+                    [s sendAvrcpGetElementAttributes];
+                    [s sendAvrcpGetPlayStatus];
+                });
+            }
         } else if (!self.sigSock || !self.streamOpen) {
             if (self.sigSock) {
                 logmsg(@"  -> Closing stale signaling channel cid=0x%04x before accepting new one", self.sigSock.cid);
                 [self closeSocket:self.sigSock];
+                // Re-apply peer info after closeSocket reset
+                if (pNameCopy.length > 0 || pAddrCopy.length > 0) {
+                    [self updateConnectedPeerName:pNameCopy addr:pAddrCopy];
+                }
             }
             sock.isMedia = NO;
             self.sigSock = sock;
@@ -1343,15 +1570,19 @@ static A2DPSink *g_sink = nil;
                 self.webUi->state.connected = 1;
                 pthread_mutex_unlock(&self.webUi->state.mu);
             }
-            [self refreshConnectedDeviceName];
+            if (!self.connectedDeviceName.length) {
+                [self refreshConnectedDeviceName];
+            }
             logmsg(@"  -> Assigned cid=0x%04x (fd=%d) as AVDTP SIGNALING channel", cid, fd);
         } else {
             sock.isMedia = YES;
+            int rcvbuf = 262144;
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
             if (self.mediaSock) [self closeSocket:self.mediaSock];
             self.mediaSock = sock;
             self.mediaPktCount = 0;
             self.rtpSynced = NO;
-            logmsg(@"  -> Assigned cid=0x%04x (fd=%d) as AVDTP MEDIA channel", cid, fd);
+            logmsg(@"  -> Assigned cid=0x%04x (fd=%d) as AVDTP MEDIA channel (SO_RCVBUF=256KB)", cid, fd);
         }
         [self.sockets addObject:sock];
 
@@ -1395,10 +1626,77 @@ static A2DPSink *g_sink = nil;
     });
 }
 
+- (void)updateAdaptiveJitter {
+    if (!self.directOut || self.userSetLatency || self.activeSeid != SEID_SBC) return;
+    uint64_t now = direct_now_ms();
+    if (self.lastMediaRecvMs == 0) {
+        self.lastMediaRecvMs = now;
+        self.jitterWinStartMs = now;
+        self.jitterLastUnderruns = self.directOut->localR.underruns;
+        return;
+    }
+    double gap = (double)(now - self.lastMediaRecvMs);
+    self.lastMediaRecvMs = now;
+    if (gap > self.jitterWinMaxGapMs && gap < 250.0) {
+        self.jitterWinMaxGapMs = gap;
+    }
+
+    if (now - self.jitterWinStartMs < 4000u) return;
+
+    uint64_t curUnderruns = self.directOut->localR.underruns;
+    uint64_t newUnderruns = curUnderruns > self.jitterLastUnderruns ? (curUnderruns - self.jitterLastUnderruns) : 0;
+    double hwMs = self.directOut->localR.hw_latency_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+    double curTarget = self.directOut->target_ms;
+    double curBuf = self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+    double maxGap = self.jitterWinMaxGapMs;
+    double floorMs = self.peerIsGamingConsole ? 44.0 : 28.0;
+    double ceilMs = 88.0;
+
+    double nextTarget = curTarget;
+    if (newUnderruns > 0 || maxGap > curBuf - 6.0) {
+        double want = hwMs + maxGap + 12.0;
+        if (want < curTarget + 8.0) want = curTarget + 8.0;
+        if (want > ceilMs) want = ceilMs;
+        nextTarget = ceil(want);
+        self.jitterCalmWindows = 0;
+    } else if (maxGap < curBuf - 18.0 && curTarget > floorMs + 0.5) {
+        self.jitterCalmWindows++;
+        if (self.jitterCalmWindows >= 7) { // ~28 s of calm RF & 0 underruns
+            nextTarget = curTarget - 4.0;
+            if (nextTarget < floorMs) nextTarget = floorMs;
+            self.jitterCalmWindows = 0;
+        }
+    } else {
+        self.jitterCalmWindows = 0;
+    }
+
+    self.jitterWinStartMs = now;
+    self.jitterWinMaxGapMs = 0.0;
+    self.jitterLastUnderruns = curUnderruns;
+
+    if (fabs(nextTarget - curTarget) >= 2.0) {
+        double actualMs = direct_audio_set_target_ms_ex(&self.directOut->localR, nextTarget, 12.0, 1);
+        self.directOut->target_ms = actualMs;
+        direct_stereo_send_ctrl(self.directOut, BT_UDP_FLAG_RESET);
+        [self sendAvdtpDelayReport];
+        if (self.webUi && self.webUi->running) {
+            pthread_mutex_lock(&self.webUi->state.mu);
+            self.webUi->state.target_ms = actualMs;
+            self.webUi->state.buf_target_ms = self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+            pthread_mutex_unlock(&self.webUi->state.mu);
+        }
+        logmsg(@"Adaptive jitter buffer: %.1f ms -> %.1f ms (buf=%.1f ms, max_gap=%.1f ms, new_ur=%llu)",
+               curTarget, actualMs,
+               self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE,
+               maxGap, (unsigned long long)newUnderruns);
+    }
+}
+
 // De-coalesce back-to-back RTP packets delivered over bluetoothd's AF_UNIX SOCK_STREAM pipe.
 // Matches exact 12-byte RTP header signature: V/P/X/CC byte, payload type, seq == expected+1, SSRC.
 - (void)handleMediaStreamBytes:(const uint8_t *)buf length:(size_t)len {
     if (!self.streaming || len < 13) return;
+    [self updateAdaptiveJitter];
 
     size_t pos = 0;
     while (pos + 13 <= len) {
@@ -1650,6 +1948,7 @@ static A2DPSink *g_sink = nil;
             [self.avrcpElemReasm setLength:0];
         }
     } else if (pdu == 0x30 && ctype == 0x0C && plen >= 9) { // GET_PLAY_STATUS
+        self.avrcpUnansweredPolls = 0;
         uint32_t dur = ((uint32_t)params[0] << 24) | ((uint32_t)params[1] << 16) |
                        ((uint32_t)params[2] << 8)  | params[3];
         uint32_t pos = ((uint32_t)params[4] << 24) | ((uint32_t)params[5] << 16) |
@@ -1713,6 +2012,7 @@ static A2DPSink *g_sink = nil;
 
 - (void)handleWebEqPreset:(NSString *)preset {
     dispatch_async(self.avdtpQueue, ^{
+        self.userSetEq = YES;
         self.eqPresetName = preset ?: @"mini";
         self.eqEnabled = ![self.eqPresetName isEqualToString:@"flat"];
         mini_eq_set_preset(&self->_decoder.eq, [self.eqPresetName UTF8String]);
@@ -1745,24 +2045,42 @@ static A2DPSink *g_sink = nil;
     });
 }
 
+- (void)sendAvdtpDelayReport {
+    if (!self.peerHasDelayReport || !self.sigSock || self.activeSeid <= 0) return;
+    uint16_t delayTenthMs = self.directOut
+        ? (uint16_t)lrint((self.directOut->target_ms + 8.0) * 10.0)
+        : 1500;
+    uint8_t dr[5] = {
+        (uint8_t)(((++self.localTxLabel & 0x0F) << 4) | AVDTP_MSG_COMMAND),
+        AVDTP_DELAYREPORT,
+        (uint8_t)(self.activeSeid << 2),
+        (uint8_t)(delayTenthMs >> 8), (uint8_t)(delayTenthMs & 0xFF)
+    };
+    [self sendSig:dr length:5];
+}
+
 - (void)handleWebLatency:(double)ms {
-    if (ms < 22.0) ms = 22.0;
+    if (ms < 20.0) ms = 20.0;
     if (ms > 150.0) ms = 150.0;
     dispatch_async(self.avdtpQueue, ^{
         self.userSetLatency = YES;
         if (self.directOut) {
-            self.directOut->target_ms = ms;
-            direct_audio_set_target_ms(&self.directOut->localR, ms);
+            // AAC-LC frames are 21.33 ms each so require >= 38 ms software buffer; SBC works down to 12 ms
+            double minBufMs = (self.activeSeid == SEID_AAC) ? 38.0 : 12.0;
+            double actualMs = direct_audio_set_target_ms_ex(&self.directOut->localR, ms, minBufMs, 1);
+            self.directOut->target_ms = actualMs;
             if (self.streaming) {
                 direct_stereo_send_ctrl(self.directOut, BT_UDP_FLAG_RESET);
             }
+            [self sendAvdtpDelayReport];
             if (self.webUi && self.webUi->running) {
                 pthread_mutex_lock(&self.webUi->state.mu);
-                self.webUi->state.target_ms = ms;
+                self.webUi->state.target_ms = actualMs;
                 self.webUi->state.buf_target_ms = self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE;
                 pthread_mutex_unlock(&self.webUi->state.mu);
             }
-            logmsg(@"Web UI updated sync latency target -> %.1f ms", ms);
+            logmsg(@"Web UI updated sync latency target -> %.1f ms (effective %.1f ms, buf=%.1f ms, snap=1)",
+                   ms, actualMs, self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE);
         }
     });
 }
@@ -1972,17 +2290,20 @@ static A2DPSink *g_sink = nil;
 
     switch (sig) {
         case AVDTP_DISCOVER: {
+            BOOL forceSbc = self.sbcOnly || self.peerIsGamingConsole;
             uint8_t rsp[6];
             size_t rlen = 2;
             rsp[0] = hdrAccept;
             rsp[1] = AVDTP_DISCOVER;
             rsp[rlen++] = (uint8_t)((SEID_SBC << 2) | ((self.activeSeid == SEID_SBC && self.streamOpen) ? 0x02 : 0x00));
             rsp[rlen++] = 0x08; // Audio Sink
-            if (!self.sbcOnly) {
+            if (!forceSbc) {
                 rsp[rlen++] = (uint8_t)((SEID_AAC << 2) | ((self.activeSeid == SEID_AAC && self.streamOpen) ? 0x02 : 0x00));
                 rsp[rlen++] = 0x08; // Audio Sink
             }
-            logmsg(@"  -> DISCOVER reply (%s)", self.sbcOnly ? "SBC" : "SBC + AAC");
+            logmsg(@"  -> DISCOVER reply (%s%s)",
+                   forceSbc ? "SBC" : "SBC + AAC",
+                   (self.peerIsGamingConsole && !self.sbcOnly) ? " — gaming low-latency mode" : "");
             [self sendSig:rsp length:rlen];
             break;
         }
@@ -1992,6 +2313,7 @@ static A2DPSink *g_sink = nil;
             if (len < 3) break;
             uint8_t seid = (data[2] >> 2) & 0x3F;
             BOOL all = (sig == AVDTP_GET_ALL_CAPABILITIES);
+            BOOL forceSbc = self.sbcOnly || self.peerIsGamingConsole;
             uint8_t rsp[32];
             size_t n = 0;
             rsp[n++] = hdrAccept;
@@ -2006,7 +2328,7 @@ static A2DPSink *g_sink = nil;
                 rsp[n++] = 0xFF; // all blocks/subbands/alloc
                 rsp[n++] = 0x02; // min bitpool
                 rsp[n++] = 0x35; // max bitpool 53
-            } else if (seid == SEID_AAC && !self.sbcOnly) {
+            } else if (seid == SEID_AAC && !forceSbc) {
                 rsp[n++] = 0x07; rsp[n++] = 0x08;
                 rsp[n++] = 0x00; // Audio
                 rsp[n++] = 0x02; // MPEG-2,4 AAC
@@ -2033,7 +2355,8 @@ static A2DPSink *g_sink = nil;
             if (len < 4) break;
             uint8_t acp = (data[2] >> 2) & 0x3F;
             uint8_t intl = (data[3] >> 2) & 0x3F;
-            if (acp != SEID_SBC && (acp != SEID_AAC || self.sbcOnly)) {
+            BOOL forceSbc = self.sbcOnly || self.peerIsGamingConsole;
+            if (acp != SEID_SBC && (acp != SEID_AAC || forceSbc)) {
                 uint8_t rej[4] = { hdrReject, sig, 0x00, 0x12 };
                 [self sendSig:rej length:4];
                 break;
@@ -2050,23 +2373,43 @@ static A2DPSink *g_sink = nil;
                 if (cat == 0x08) hasDelayReport = YES;
                 pos += 2 + losc;
             }
+            self.peerHasDelayReport = hasDelayReport;
 
             if (decoder_init(&_decoder, acp, self.eqEnabled ? 1 : 0) != 0) {
                 uint8_t rej[4] = { hdrReject, sig, 0x07, 0x29 };
                 [self sendSig:rej length:4];
                 break;
             }
+            if (!self.userSetEq && self.eqEnabled) {
+                self.eqPresetName = self.peerIsGamingConsole ? @"gaming" : @"mini";
+                if (self.webUi && self.webUi->running) {
+                    pthread_mutex_lock(&self.webUi->state.mu);
+                    strncpy(self.webUi->state.eq_preset, [self.eqPresetName UTF8String], sizeof(self.webUi->state.eq_preset) - 1);
+                    pthread_mutex_unlock(&self.webUi->state.mu);
+                }
+            }
             mini_eq_set_preset(&_decoder.eq, [self.eqPresetName UTF8String]);
-            // Auto-tune buffer depth by codec unless user manually pinned latency:
-            // - SBC (e.g. Nintendo Switch) streams steady ~15ms packets -> 32ms ultra-low gaming latency
-            // - AAC-LC (e.g. iPhone) batches 3-4 frames (~65ms radio bursts) -> 80ms for 0 underruns
+            // Auto-tune buffer depth by codec & device unless user manually pinned latency:
+            // - Gaming console SBC (e.g. Nintendo Switch 2) -> start at 56 ms, live adaptive jitter tracks RF bursts (44-88 ms)
+            // - Standard SBC -> defaultLatencyMs (min 28 ms)
+            // - AAC-LC (e.g. iPhone) batches 3-4 frames (~65 ms radio bursts) -> 80 ms for 0 underruns
             if (self.directOut && !self.userSetLatency) {
-                double autoMs = (acp == SEID_AAC) ? 80.0 : self.defaultLatencyMs;
-                if (autoMs < 32.0 && acp == SEID_SBC) autoMs = 32.0;
-                self.directOut->target_ms = autoMs;
-                direct_audio_set_target_ms(&self.directOut->localR, autoMs);
+                double autoMs;
+                double minBufMs;
+                if (acp == SEID_AAC) {
+                    autoMs = 80.0;
+                    minBufMs = 38.0;
+                } else if (self.peerIsGamingConsole) {
+                    autoMs = 56.0;
+                    minBufMs = 12.0;
+                } else {
+                    autoMs = self.defaultLatencyMs < 28.0 ? 28.0 : self.defaultLatencyMs;
+                    minBufMs = 12.0;
+                }
+                double actualMs = direct_audio_set_target_ms_ex(&self.directOut->localR, autoMs, minBufMs, 0);
+                self.directOut->target_ms = actualMs;
                 logmsg(@"  -> Auto-tuned direct sync latency for %s -> %.1f ms (buf=%.1f ms)",
-                       acp == SEID_AAC ? "AAC-LC" : "SBC", autoMs,
+                       acp == SEID_AAC ? "AAC-LC" : "SBC", actualMs,
                        self.directOut->localR.target_buf_frames * 1000.0 / DIRECT_SAMPLE_RATE);
             }
             if (self.webUi && self.webUi->running) {
@@ -2085,16 +2428,7 @@ static A2DPSink *g_sink = nil;
             [self sendSig:rsp length:2];
 
             if (hasDelayReport) {
-                uint16_t delayTenthMs = self.directOut
-                    ? (uint16_t)lrint((self.directOut->target_ms + 10.0) * 10.0)
-                    : 1500;
-                uint8_t dr[5] = {
-                    (uint8_t)(((++self.localTxLabel & 0x0F) << 4) | AVDTP_MSG_COMMAND),
-                    AVDTP_DELAYREPORT,
-                    (uint8_t)(acp << 2),
-                    (uint8_t)(delayTenthMs >> 8), (uint8_t)(delayTenthMs & 0xFF)
-                };
-                [self sendSig:dr length:5];
+                [self sendAvdtpDelayReport];
             }
             break;
         }
@@ -2136,11 +2470,13 @@ static A2DPSink *g_sink = nil;
                 if (self.avrcpPlayStatus != 1) self.webUi->state.play_status = 1;
                 pthread_mutex_unlock(&self.webUi->state.mu);
             }
-            if (self.avrcpSock) {
+            if (self.avrcpSock && self.peerSupportsAvrcpMedia) {
                 [self sendAvrcpGetElementAttributes];
                 [self sendAvrcpGetPlayStatus];
             }
-            [self refreshConnectedDeviceName];
+            if (!self.connectedDeviceName.length) {
+                [self refreshConnectedDeviceName];
+            }
             if (!self.directOut) {
                 if (self.writerL) {
                     route_snapcast_stereo_bluetooth(self.snapLeftClientId);
@@ -2240,11 +2576,44 @@ static void swizzled_classicHandleMsg(id self, SEL _cmd, unsigned short msg, id 
         uint16_t mtu = (uint16_t)[d[@"kCBMsgArgOutMTU"] unsignedIntValue];
         int res      = [d[@"kCBMsgArgResult"] intValue];
         int rawFd    = extract_fd(d[@"kCBMsgArgSocket"]);
-        logmsg(@"[CBClassicManager] msg=0x1b (L2CAP OPEN) psm=0x%04x cid=0x%04x mtu=%u res=%d fd=%d args=%@",
-               psm, cid, mtu, res, rawFd, d);
+
+        // Resolve peer name & BT address directly from CBClassicManager before AVDTP_DISCOVER arrives
+        NSString *peerName = nil;
+        NSString *peerAddr = nil;
+        id peerObj = nil;
+        id uuidObj = d[@"kCBMsgArgDeviceUUID"];
+        NSUUID *nsuuid = nil;
+        if ([uuidObj isKindOfClass:[NSUUID class]]) {
+            nsuuid = (NSUUID *)uuidObj;
+        } else if ([uuidObj isKindOfClass:[NSString class]]) {
+            nsuuid = [[NSUUID alloc] initWithUUIDString:(NSString *)uuidObj];
+        }
+        SEL selById = NSSelectorFromString(@"peerWithIdentifier:");
+        if (nsuuid && [self respondsToSelector:selById]) {
+            peerObj = ((id (*)(id, SEL, id))objc_msgSend)(self, selById, nsuuid);
+        }
+        SEL selByInfo = NSSelectorFromString(@"peerWithInfo:");
+        if (!peerObj && [self respondsToSelector:selByInfo]) {
+            peerObj = ((id (*)(id, SEL, id))objc_msgSend)(self, selByInfo, d);
+        }
+        if (peerObj) {
+            SEL selName = NSSelectorFromString(@"name");
+            SEL selAddr = NSSelectorFromString(@"addressString");
+            if ([peerObj respondsToSelector:selName]) {
+                id n = ((id (*)(id, SEL))objc_msgSend)(peerObj, selName);
+                if ([n isKindOfClass:[NSString class]]) peerName = (NSString *)n;
+            }
+            if ([peerObj respondsToSelector:selAddr]) {
+                id a = ((id (*)(id, SEL))objc_msgSend)(peerObj, selAddr);
+                if ([a isKindOfClass:[NSString class]]) peerAddr = (NSString *)a;
+            }
+        }
+
+        logmsg(@"[CBClassicManager] msg=0x1b (L2CAP OPEN) psm=0x%04x cid=0x%04x mtu=%u res=%d fd=%d peer=\"%@\" (%@)",
+               psm, cid, mtu, res, rawFd, peerName ?: @"?", peerAddr ?: @"?");
         if ((psm == AVDTP_PSM || psm == AVCTP_PSM) && res == 0 && rawFd >= 0 && g_sink) {
             // Take direct ownership of rawFd — do NOT let CoreBluetooth drop or close it!
-            [g_sink handleIncomingSocketFD:rawFd psm:psm cid:cid outMTU:mtu];
+            [g_sink handleIncomingSocketFD:rawFd psm:psm cid:cid outMTU:mtu peerName:peerName peerAddr:peerAddr];
             return;
         }
     } else if (msg == 0x1c && [args isKindOfClass:[NSDictionary class]]) {
@@ -2254,6 +2623,49 @@ static void swizzled_classicHandleMsg(id self, SEL _cmd, unsigned short msg, id 
     }
     if (orig_classicHandleMsg) {
         ((void (*)(id, SEL, unsigned short, id))orig_classicHandleMsg)(self, _cmd, msg, args);
+    }
+}
+
+static IMP orig_pairingFailed = NULL;
+
+static void swizzled_pairingFailed(id self, SEL _cmd, id agent, id peer, NSError *error) {
+    if (orig_pairingFailed) {
+        ((void (*)(id, SEL, id, id, id))orig_pairingFailed)(self, _cmd, agent, peer, error);
+    }
+    if (!error || !peer) return;
+    // macOS bluetoothd rejects Just Works re-pairing from an already-paired Nintendo Switch
+    // with CBInternalErrorDomain Code=11 ("Pincode or Link Key was incorrect").
+    // Auto-heal ONLY for Nintendo Switch so its automatic 3-second retry pairs cleanly!
+    if (error.code == 11 && [error.domain containsString:@"CBInternalErrorDomain"]) {
+        NSString *pName = nil;
+        NSString *pAddr = nil;
+        SEL selName = NSSelectorFromString(@"name");
+        SEL selAddr = NSSelectorFromString(@"addressString");
+        if ([peer respondsToSelector:selName]) {
+            id n = ((id (*)(id, SEL))objc_msgSend)(peer, selName);
+            if ([n isKindOfClass:[NSString class]]) pName = (NSString *)n;
+        }
+        if ([peer respondsToSelector:selAddr]) {
+            id a = ((id (*)(id, SEL))objc_msgSend)(peer, selAddr);
+            if ([a isKindOfClass:[NSString class]]) pAddr = (NSString *)a;
+        }
+        if (is_gaming_console_name(pName)) {
+            logmsg(@"Auto-healing stale Switch pairing for \"%@\" (%@) after Code=11 rejection — removing stale record so retry pairs cleanly!",
+                   pName, pAddr ?: @"?");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                SEL selRemove = NSSelectorFromString(@"remove");
+                for (IOBluetoothDevice *dev in [IOBluetoothDevice pairedDevices]) {
+                    BOOL match = (pAddr.length > 0 && dev.addressString &&
+                                  [[dev.addressString stringByReplacingOccurrencesOfString:@"-" withString:@":"]
+                                      caseInsensitiveCompare:[pAddr stringByReplacingOccurrencesOfString:@"-" withString:@":"]] == NSOrderedSame)
+                              || is_gaming_console_name(dev.name);
+                    if (match && [dev respondsToSelector:selRemove]) {
+                        ((void (*)(id, SEL))objc_msgSend)(dev, selRemove);
+                        logmsg(@"  -> Removed stale pairing record for \"%@\" (%@)", dev.name ?: @"?", dev.addressString ?: @"?");
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -2269,6 +2681,15 @@ static void install_classic_l2cap_hook(void) {
         logmsg(@"Installed CBClassicManager -handleMsg:args: hook (intercepts msg 0x1b L2CAP fd)");
     } else {
         logmsg(@"ERROR: CBClassicManager -handleMsg:args: method not found!");
+    }
+
+    Class coordCls = NSClassFromString(@"IOBluetoothCoreBluetoothCoordinator");
+    if (coordCls) {
+        Method pm = class_getInstanceMethod(coordCls, NSSelectorFromString(@"pairingAgent:peerDidFailToCompletePairing:error:"));
+        if (pm) {
+            orig_pairingFailed = method_setImplementation(pm, (IMP)swizzled_pairingFailed);
+            logmsg(@"Installed Switch pairing auto-heal hook (recovers stale Code=11 Just Works rejections)");
+        }
     }
 }
 
@@ -2642,6 +3063,13 @@ int main(int argc, const char *argv[]) {
             (void)t;
             if (g_sink && g_sink.avrcpSock && g_sink.streaming) {
                 dispatch_async(g_sink.avdtpQueue, ^{
+                    if (!g_sink.peerSupportsAvrcpMedia) return;
+                    if (g_sink.avrcpUnansweredPolls >= 3) {
+                        g_sink.peerSupportsAvrcpMedia = NO;
+                        logmsg(@"AVRCP peer did not respond to PlayStatus; disabling periodic polling");
+                        return;
+                    }
+                    g_sink.avrcpUnansweredPolls++;
                     [g_sink sendAvrcpGetPlayStatus];
                 });
             }
