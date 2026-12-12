@@ -301,6 +301,16 @@ typedef struct {
     int mono_cap;
     int stereo_split;
     uint64_t udp_pkts_sent;
+    // Left-peer encrypted UDP heartbeat telemetry
+    uint32_t ping_seq;
+    uint64_t last_ping_sent_us;
+    uint64_t last_pong_ms;
+    double   peer_rtt_ms;
+    double   peer_fill_ms;
+    double   peer_hw_lat_ms;
+    uint32_t peer_underruns;
+    uint32_t peer_drops;
+    int      peer_online;
     int initialized;
 } DirectStereoOutput;
 
@@ -341,6 +351,8 @@ static int direct_stereo_init(DirectStereoOutput *d, const char *peer_host, int 
             if (d->udp_fd >= 0) {
                 int sndbuf = 262144;
                 setsockopt(d->udp_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+                int uflags = fcntl(d->udp_fd, F_GETFL, 0);
+                if (uflags >= 0) fcntl(d->udp_fd, F_SETFL, uflags | O_NONBLOCK);
                 direct_udp_set_realtime_qos(d->udp_fd);
                 memcpy(&d->peer_addr, res->ai_addr, sizeof(d->peer_addr));
                 d->has_peer = 1;
@@ -397,6 +409,77 @@ static void direct_stereo_send_ctrl(DirectStereoOutput *d, uint16_t flags) {
     size_t pkt_len = bt_udp_seal_packet(&d->crypto, pkt, 0);
     if (pkt_len > 0) {
         sendto(d->udp_fd, pkt, pkt_len, 0, (struct sockaddr *)&d->peer_addr, sizeof(d->peer_addr));
+    }
+}
+
+static void direct_stereo_send_ping(DirectStereoOutput *d) {
+    if (!d || !d->has_peer || d->udp_fd < 0) return;
+    uint8_t pkt[sizeof(BtUdpHeader) + BT_UDP_TAG_LEN];
+    BtUdpHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic         = htonl(BT_UDP_MAGIC);
+    hdr.stream_id     = htonl(0xFFFEu);
+    hdr.seq           = htonl(++d->ping_seq);
+    hdr.num_frames    = htons(0);
+    hdr.flags         = htons((uint16_t)(BT_UDP_FLAG_PING | (d->crypto.enabled ? BT_UDP_FLAG_ENC : 0)));
+    hdr.target_ms_x10 = htons((uint16_t)lrint(d->target_ms * 10.0));
+    memcpy(hdr.session_salt, d->session_salt, 6);
+    memcpy(pkt, &hdr, sizeof(hdr));
+    size_t pkt_len = bt_udp_seal_packet(&d->crypto, pkt, 0);
+    if (pkt_len > 0) {
+        d->last_ping_sent_us = direct_now_us();
+        sendto(d->udp_fd, pkt, pkt_len, 0, (struct sockaddr *)&d->peer_addr, sizeof(d->peer_addr));
+    }
+}
+
+static void direct_stereo_sync_peer_webui(DirectStereoOutput *d, WebUiServer *webUi) {
+    if (!d || !webUi || !webUi->running) return;
+    uint64_t now = direct_now_ms();
+    int online = (d->last_pong_ms > 0 && (now - d->last_pong_ms) < 6500u) ? 1 : 0;
+    d->peer_online = online;
+    pthread_mutex_lock(&webUi->state.mu);
+    webUi->state.peer_online    = online;
+    webUi->state.peer_rtt_ms    = online ? d->peer_rtt_ms : 0.0;
+    webUi->state.peer_fill_ms   = online ? d->peer_fill_ms : 0.0;
+    webUi->state.peer_hw_lat_ms = online ? d->peer_hw_lat_ms : 0.0;
+    webUi->state.peer_underruns = d->peer_underruns;
+    webUi->state.peer_drops     = d->peer_drops;
+    pthread_mutex_unlock(&webUi->state.mu);
+}
+
+static void direct_stereo_drain_pongs(DirectStereoOutput *d, WebUiServer *webUi) {
+    if (!d || !d->has_peer || d->udp_fd < 0) return;
+    uint8_t buf[sizeof(BtUdpHeader) + sizeof(BtUdpPongPayload) + BT_UDP_TAG_LEN + 32];
+    for (;;) {
+        struct sockaddr_in src;
+        socklen_t slen = sizeof(src);
+        ssize_t n = recvfrom(d->udp_fd, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&src, &slen);
+        if (n < (ssize_t)(sizeof(BtUdpHeader) + sizeof(BtUdpPongPayload))) break;
+        if (src.sin_addr.s_addr != d->peer_addr.sin_addr.s_addr) continue;
+
+        BtUdpHeader hdr;
+        memcpy(&hdr, buf, sizeof(hdr));
+        if (ntohl(hdr.magic) != BT_UDP_MAGIC) continue;
+        uint16_t flags = ntohs(hdr.flags);
+        uint16_t nf = ntohs(hdr.num_frames);
+        if (!(flags & BT_UDP_FLAG_PONG) || nf != (sizeof(BtUdpPongPayload) / sizeof(int16_t))) continue;
+        if (d->crypto.enabled) {
+            if (!(flags & BT_UDP_FLAG_ENC)) continue;
+            if (bt_udp_open_packet(&d->crypto, buf, (size_t)n, sizeof(BtUdpPongPayload)) != 0) continue;
+        }
+        BtUdpPongPayload pl;
+        memcpy(&pl, buf + sizeof(BtUdpHeader), sizeof(pl));
+        uint64_t nowUs = direct_now_us();
+        if (ntohl(hdr.seq) == d->ping_seq && d->last_ping_sent_us > 0 && nowUs >= d->last_ping_sent_us) {
+            double rtt = (double)(nowUs - d->last_ping_sent_us) / 1000.0;
+            if (rtt < 250.0) d->peer_rtt_ms = rtt;
+        }
+        d->last_pong_ms   = direct_now_ms();
+        d->peer_underruns = ntohl(pl.underruns);
+        d->peer_drops     = ntohl(pl.drops);
+        d->peer_fill_ms   = (double)ntohs(pl.fill_ms_x10) / 10.0;
+        d->peer_hw_lat_ms = (double)ntohs(pl.hw_lat_ms_x10) / 10.0;
+        direct_stereo_sync_peer_webui(d, webUi);
     }
 }
 
@@ -3075,6 +3158,30 @@ int main(int argc, const char *argv[]) {
             }
         }];
 
+        dispatch_source_t udpPongSrc = nil;
+        if (directPtr && directPtr->has_peer && directPtr->udp_fd >= 0) {
+            udpPongSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,
+                                                (uintptr_t)directPtr->udp_fd, 0, g_sink.avdtpQueue);
+            dispatch_source_set_event_handler(udpPongSrc, ^{
+                direct_stereo_drain_pongs(directPtr, webUiPtr);
+            });
+            dispatch_resume(udpPongSrc);
+            // Send an initial heartbeat immediately on startup
+            dispatch_async(g_sink.avdtpQueue, ^{
+                direct_stereo_send_ping(directPtr);
+            });
+        }
+
+        NSTimer *peerPingTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
+            (void)t;
+            if (directPtr && directPtr->has_peer && g_sink) {
+                dispatch_async(g_sink.avdtpQueue, ^{
+                    direct_stereo_sync_peer_webui(directPtr, webUiPtr);
+                    direct_stereo_send_ping(directPtr);
+                });
+            }
+        }];
+
         while (!g_stop) {
             @autoreleasepool {
                 [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
@@ -3086,6 +3193,8 @@ int main(int argc, const char *argv[]) {
         [codTimer invalidate];
         [idleTimer invalidate];
         [avrcpPollTimer invalidate];
+        [peerPingTimer invalidate];
+        if (udpPongSrc) dispatch_source_cancel(udpPongSrc);
         if (discoverable) {
             IOBluetoothPreferenceSetDiscoverableState(wasDiscoverable);
         }

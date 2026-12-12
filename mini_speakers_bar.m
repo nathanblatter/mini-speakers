@@ -237,7 +237,6 @@
     double targetMs = [d[@"target_ms"] doubleValue];
     double bufFill  = [d[@"buf_fill_ms"] doubleValue];
     double bufTgt   = [d[@"buf_target_ms"] doubleValue];
-    double pllRate  = [d[@"pll_rate"] doubleValue];
     unsigned long long underruns = [d[@"underruns"] unsignedLongLongValue];
     int playStatus  = [d[@"play_status"] intValue];
     int volPct      = [d[@"volume_pct"] intValue];
@@ -267,9 +266,23 @@
         self.nowPlayingItem.hidden = YES;
     }
 
-    NSString *pairInfo = hasPeer ? (encrypted ? @"Stereo · AES-256" : @"Stereo · Plain") : @"Single Mac";
-    self.syncLineItem.title = [NSString stringWithFormat:@"Sync %.1f/%.1f ms · %.5fx · %@ (%llu ur)",
-                               bufFill, bufTgt, pllRate, pairInfo, underruns];
+    BOOL peerOnline = [d[@"peer_online"] boolValue];
+    double peerRtt  = [d[@"peer_rtt_ms"] doubleValue];
+    unsigned long long peerUr = [d[@"peer_underruns"] unsignedLongLongValue];
+    unsigned long long peerDrops = [d[@"peer_drops"] unsignedLongLongValue];
+    NSString *pairInfo;
+    if (hasPeer) {
+        if (peerOnline) {
+            pairInfo = [NSString stringWithFormat:@"Left ● %.1fms (%llu ur/%llu drop)%@",
+                        peerRtt, peerUr, peerDrops, encrypted ? @" · AES" : @""];
+        } else {
+            pairInfo = @"Left ○ Offline";
+        }
+    } else {
+        pairInfo = @"Single Mac";
+    }
+    self.syncLineItem.title = [NSString stringWithFormat:@"Sync %.1f/%.1f ms · %@ (R %llu ur)",
+                               bufFill, bufTgt, pairInfo, underruns];
 
     self.playPauseItem.title = (playStatus == 1) ? @"Pause" : @"Play";
     self.playPauseItem.enabled = avrcp;

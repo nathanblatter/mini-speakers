@@ -216,6 +216,38 @@ int main(int argc, char **argv) {
             if ((flags & BT_UDP_FLAG_ENC) || (size_t)n < sizeof(BtUdpHeader) + payload_len) continue;
         }
 
+        // 2b. Authenticated heartbeat PING -> reply immediately with encrypted PONG + live stats
+        if (flags & BT_UDP_FLAG_PING) {
+            uint8_t pong[sizeof(BtUdpHeader) + sizeof(BtUdpPongPayload) + BT_UDP_TAG_LEN];
+            BtUdpHeader phdr;
+            memset(&phdr, 0, sizeof(phdr));
+            phdr.magic         = htonl(BT_UDP_MAGIC);
+            phdr.stream_id     = htonl(0xFFFFu); // distinct nonce domain from audio stream_id
+            phdr.seq           = htonl(seq);
+            phdr.num_frames    = htons((uint16_t)(sizeof(BtUdpPongPayload) / sizeof(int16_t)));
+            phdr.flags         = htons((uint16_t)(BT_UDP_FLAG_PONG | (crypto.enabled ? BT_UDP_FLAG_ENC : 0)));
+            phdr.target_ms_x10 = htons((uint16_t)lrint(player.target_total_ms * 10.0));
+            memcpy(phdr.session_salt, hdr.session_salt, 6);
+
+            BtUdpPongPayload pl;
+            memset(&pl, 0, sizeof(pl));
+            pl.underruns     = htonl((uint32_t)player.underruns);
+            pl.drops         = htonl((uint32_t)dropped_pkts);
+            double fillMs    = stream_active ? (player.ewma_fill * 1000.0 / DIRECT_SAMPLE_RATE) : 0.0;
+            double hwMs      = player.hw_latency_frames * 1000.0 / DIRECT_SAMPLE_RATE;
+            pl.fill_ms_x10   = htons((uint16_t)lrint(fillMs * 10.0));
+            pl.hw_lat_ms_x10 = htons((uint16_t)lrint(hwMs * 10.0));
+            pl.streaming     = stream_active ? 1 : 0;
+
+            memcpy(pong, &phdr, sizeof(phdr));
+            memcpy(pong + sizeof(phdr), &pl, sizeof(pl));
+            size_t pong_len = bt_udp_seal_packet(&crypto, pong, sizeof(pl));
+            if (pong_len > 0) {
+                sendto(fd, pong, pong_len, 0, (struct sockaddr *)&src, srclen);
+            }
+            continue;
+        }
+
         // 3. Anti-replay check across (session_salt, stream_id, seq)
         int same_salt = (have_salt && memcmp(cur_salt, hdr.session_salt, 6) == 0);
         if (same_salt) {

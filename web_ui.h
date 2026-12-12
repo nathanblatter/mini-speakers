@@ -55,6 +55,12 @@ typedef struct {
     int      has_peer;
     char     peer_desc[96];
     int      encrypted;
+    int      peer_online;
+    double   peer_rtt_ms;
+    double   peer_fill_ms;
+    double   peer_hw_lat_ms;
+    uint32_t peer_underruns;
+    uint32_t peer_drops;
 
     // AVRCP Now Playing & Playback state
     int      avrcp_connected;
@@ -279,6 +285,7 @@ static const char *WEB_UI_HTML =
 ".badge{font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:rgba(30,41,59,.85);border:1px solid var(--border);color:var(--muted)}"
 ".badge.ok{color:var(--green);border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.09)}"
 ".badge.hi{color:var(--accent);border-color:rgba(56,189,248,.35);background:rgba(56,189,248,.09)}"
+".badge.err{color:#f87171;border-color:rgba(248,113,113,.4);background:rgba(248,113,113,.1)}"
 ".grid{display:grid;grid-template-columns:1.25fr 1fr;gap:16px}"
 "@media(max-width:780px){.grid{grid-template-columns:1fr}}"
 ".card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:18px;backdrop-filter:blur(14px)}"
@@ -400,8 +407,10 @@ static const char *WEB_UI_HTML =
 "    bcr.textContent=d.encrypted?'AES-256-CTR + HMAC':'UDP Unencrypted';"
 "    bcr.className='badge'+(d.encrypted?' ok':'');"
 "    const bp=document.getElementById('b-peer');"
-"    bp.textContent=d.has_peer?('Stereo Pair: '+d.peer_desc):'Single Mac Stereo';"
-"    bp.className='badge'+(d.has_peer?' hi':'');"
+"    if(d.has_peer){"
+"      if(d.peer_online){bp.textContent='Left Online · '+d.peer_rtt_ms.toFixed(1)+' ms RTT';bp.className='badge ok';}"
+"      else{bp.textContent='Left Offline ('+d.peer_desc+')';bp.className='badge err';}"
+"    }else{bp.textContent='Single Mac Stereo';bp.className='badge';}"
 "    document.getElementById('rate-lbl').textContent=(d.in_rate||48000)+' Hz \\u2192 48 kHz';"
 "    document.getElementById('avrcp-lbl').textContent=d.avrcp?'AVRCP Connected':'AVRCP Idle';"
 "    document.getElementById('np-title').textContent=d.title||(d.streaming?'Streaming Audio':'Waiting for Bluetooth audio...');"
@@ -428,7 +437,7 @@ static const char *WEB_UI_HTML =
 "    document.getElementById('s-pll').textContent=d.pll_rate.toFixed(5)+'x';"
 "    document.getElementById('s-ur').textContent=d.underruns+' underruns';"
 "    document.getElementById('s-udp').textContent=d.udp_pkts+' pkts';"
-"    document.getElementById('s-peer').textContent=d.has_peer?d.peer_desc:'Local only';"
+"    document.getElementById('s-peer').textContent=d.has_peer?(d.peer_online?(d.peer_desc+' · '+d.peer_underruns+' ur · '+d.peer_drops+' drops'):(d.peer_desc+' (offline)')):'Local only';"
 "    drawSpec(d.bands||[]);drawWave(d.wave||[]);"
 "  }catch(e){}"
 "  setTimeout(tick,45);"
@@ -482,6 +491,8 @@ static void web_build_state_json(WebUiServer *srv, char *out, size_t cap) {
         "\"target_ms\":%.1f,\"hw_lat_ms\":%.2f,\"buf_fill_ms\":%.2f,\"buf_target_ms\":%.2f,"
         "\"pll_rate\":%.6f,\"underruns\":%llu,\"udp_pkts\":%llu,"
         "\"has_peer\":%s,\"peer_desc\":\"%s\",\"encrypted\":%s,"
+        "\"peer_online\":%s,\"peer_rtt_ms\":%.2f,\"peer_fill_ms\":%.1f,\"peer_hw_lat_ms\":%.1f,"
+        "\"peer_underruns\":%u,\"peer_drops\":%u,"
         "\"avrcp\":%s,\"play_status\":%d,\"track_pos_ms\":%u,\"track_dur_ms\":%u,"
         "\"title\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\","
         "\"volume_pct\":%d,\"eq_preset\":\"%s\","
@@ -494,6 +505,9 @@ static void web_build_state_json(WebUiServer *srv, char *out, size_t cap) {
         snap.pll_rate, snap.underruns, snap.udp_pkts,
         snap.has_peer ? "true" : "false", e_peer,
         snap.encrypted ? "true" : "false",
+        snap.peer_online ? "true" : "false",
+        snap.peer_rtt_ms, snap.peer_fill_ms, snap.peer_hw_lat_ms,
+        snap.peer_underruns, snap.peer_drops,
         snap.avrcp_connected ? "true" : "false",
         snap.play_status, live_pos, snap.track_dur_ms,
         e_title, e_artist, e_album,

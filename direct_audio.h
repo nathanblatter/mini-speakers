@@ -45,7 +45,18 @@ static inline void direct_udp_set_realtime_qos(int fd) {
 #define BT_UDP_FLAG_RESET   0x0001u
 #define BT_UDP_FLAG_STOP    0x0002u
 #define BT_UDP_FLAG_ENC     0x0004u     // AES-256-CTR payload + 16-byte HMAC-SHA256 tag
+#define BT_UDP_FLAG_PING    0x0008u     // Heartbeat probe Right -> Left
+#define BT_UDP_FLAG_PONG    0x0010u     // Heartbeat reply Left -> Right (carries BtUdpPongPayload)
 #define BT_UDP_TAG_LEN      16u
+
+typedef struct __attribute__((packed)) {
+    uint32_t underruns;     // htonl(player.underruns)
+    uint32_t drops;         // htonl(dropped_pkts)
+    uint16_t fill_ms_x10;   // htons(ewma_fill_ms * 10)
+    uint16_t hw_lat_ms_x10; // htons(hw_lat_ms * 10)
+    uint8_t  streaming;     // 0 or 1
+    uint8_t  reserved[3];   // 0
+} BtUdpPongPayload; // 16 bytes (= 8 int16 frames)
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;          // htonl(BT_UDP_MAGIC)
@@ -310,6 +321,12 @@ static inline uint64_t direct_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static inline uint64_t direct_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
 }
 
 static void direct_audio_query_hw_latency(DirectAudioPlayer *p) {

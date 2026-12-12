@@ -4,21 +4,27 @@ Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVR
 
 ## Features
 
-- **Real Bluetooth Speaker on macOS (SIP intact):** Works with iPhone, iPad, Nintendo Switch, Mac, Android, etc. Advertises as a standard Bluetooth Loudspeaker (`0x240414`) with **A2DP 1.3 Sink (`0x110B`)** and **AVRCP 1.6 Target (`0x110C`)**.
-- **SBC + AAC-LC (LATM) Decoding:** Real-time FFmpeg decoding with `SOCK_STREAM` RTP de-coalescing.
+- **Real Bluetooth Speaker on macOS (SIP intact):** Works with iPhone, iPad, Nintendo Switch / Switch 2, Mac, Android, etc. Advertises as a standard Bluetooth Loudspeaker (`0x240414`) with **A2DP 1.3 Sink (`0x110B`)** and **AVRCP 1.6 Target (`0x110C`)**.
+- **SBC + AAC-LC (LATM) Decoding & Nintendo Switch Low-Latency Mode:**
+  - Real-time FFmpeg decoding with `SOCK_STREAM` RTP de-coalescing.
+  - Automatically detects Nintendo Switch / Switch 2 on L2CAP connect to negotiate **SBC** (eliminating AAC encoder/framing lag while keeping full **AAC-LC** for iPhone/iPad), disables unanswered AVRCP media polling, and **auto-heals stale Just Works pairing rejections** (`Code=11`) so Switch reconnects cleanly without manual unpairing.
+- **Adaptive Jitter Buffer & Predictive Packet Loss Concealment (PLC):**
+  - Continuously tracks live Bluetooth RF burst gaps (e.g. Joy-Con 2.4 GHz sharing) and smoothly adjusts sync latency in real time across both Mac minis (`AVDTP_DELAYREPORT` + instant click-free buffer snap).
+  - Pitch-matched autocorrelation PLC synthesizes smooth decaying tails during transient RF drops with fast ~14 ms resume instead of audible silence gaps.
 - **Hardware Volume Sync & Media Controls (AVRCP 1.6 Target + Controller):**
-  - Bidirectional volume sync with your iPhone's hardware volume buttons.
+  - Bidirectional volume sync with your iPhone/Switch hardware volume buttons.
   - Reads live **Now Playing** track metadata (title, artist, album, progress) from your phone and sends **Play / Pause / Next / Previous** commands back over Bluetooth.
 - **Built-in Live Audio Monitor Web UI (`http://127.0.0.1:8787`) & Native macOS Menu Bar App (`mini_speakers_bar`):**
-  - Zero-dependency embedded dashboard with a real-time **24-band FFT spectrum analyzer**, **oscilloscope waveform**, **L/R VU & peak dBFS meters**, connected device name, live bitrate/PLL/buffer telemetry, Now Playing + media transport buttons, live EQ preset switcher (*Mini Boost / Warm / Bass Cut / Voice / Flat*), volume slider, and latency target toggle (*25 ms Gaming / 38 ms Music / 55 ms Safe*).
-  - Native macOS menu bar companion (`./mini_speakers_bar`) putting all status, latency toggles, EQ presets, media controls, and a shortcut to the live visualizer right in your menu bar.
-- **Dual-Mac Ultra-Low-Latency Stereo Pair (~38 ms total latency):**
-  - Right channel plays locally via CoreAudio (`AudioUnit`, 256-frame I/O buffer).
-  - Left channel streams over LAN UDP (`:4960`) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac.
+  - Zero-dependency embedded dashboard with a real-time **24-band FFT spectrum analyzer**, **oscilloscope waveform**, **L/R VU & peak dBFS meters**, connected device name, live bitrate/PLL/buffer telemetry, **live encrypted Left-speaker heartbeat (online status, LAN RTT, underruns, packet drops)**, Now Playing + media transport buttons, live EQ preset switcher (*Mini Boost / Gaming / Warm / Bass Cut / Voice / Flat*), volume slider, and latency target toggle (*25 ms Gaming / 38 ms Music / 55 ms Safe*).
+  - Native macOS menu bar companion (`./mini_speakers_bar`) putting all status, Left-speaker health, latency toggles, EQ presets, media controls, and a shortcut to the live visualizer right in your menu bar.
+- **Dual-Mac Ultra-Low-Latency Stereo Pair (~8.7 ms CoreAudio HW latency):**
+  - Right channel plays locally via CoreAudio (`AudioUnit`, 128-frame I/O buffer, `NSActivityLatencyCritical` P-core pinning, `IOPMAssertion` anti-sleep).
+  - Left channel streams over LAN UDP (`:4960`, `NET_SERVICE_TYPE_VO` + DSCP EF) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac with bidirectional encrypted heartbeat telemetry.
   - Optional built-in **AES-256-CTR + HMAC-SHA256** authenticated encryption with anti-replay protection and `--allow <ip>` source-IP filtering via macOS's hardware-accelerated `CommonCrypto` (zero external dependencies, ~2 µs/packet).
   - Both Macs measure their own CoreAudio hardware latency (`device + stream + safety + I/O buffer`) and run a lock-free SPSC ring buffer with an adaptive buffer-fill PI PLL to stay phase-locked to the Bluetooth source clock with zero drift.
 - **Single-Mac Mode:** Run `./bt_a2dp_sink` without `--peer` to use a single Mac as a stereo Bluetooth speaker immediately.
-- **Built-in Mini-Speaker EQ + Soft Limiter:** Zero-latency 4-band biquad EQ tuned for Mac mini speakers (125 Hz HPF, +2.5 dB @ 210 Hz, -2.5 dB @ 1.1 kHz, +2.0 dB high-shelf @ 6 kHz + soft limiter). Toggleable with `--no-eq`.
+- **Zero-Latency Mac Mini Speaker DSP Engine (`Mini Boost` / `Gaming` / `Warm` / `Bass Cut` / `Voice` / `Flat`):**
+  - 4-band biquad EQ tuned for Mac mini speakers, **psychoacoustic virtual sub-bass** (38–115 Hz → 120–260 Hz missing-fundamental harmonics), **Mid/Side stereo widening** above 300 Hz, and a stereo-linked dynamic compressor + soft peak limiter. Auto-selects `Gaming` EQ for Switch and `Mini Boost` for phones; toggleable live or disabled with `--no-eq`.
 - **Optional Snapcast Fallback (`--snapcast`):** Also supports streaming PCM to Snapcast TCP (`:4953` / `:4954`) or a FIFO (`--fifo`).
 
 ## How It Works
@@ -85,7 +91,7 @@ scp ~/.bt-mini-speakers.key <LEFT_MAC>:~/.bt-mini-speakers.key
 **On the Left Mac** (copy `direct_audio.h` + `bt_udp_rx.c` and compile — no Homebrew/FFmpeg needed):
 
 ```zsh
-clang -O2 -Wall -Wextra -o bt_udp_rx bt_udp_rx.c -framework AudioToolbox -framework CoreAudio -lm
+clang -O2 -Wall -Wextra -o bt_udp_rx bt_udp_rx.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework IOKit -lm
 ./bt_udp_rx --port 4960 --key-file ~/.bt-mini-speakers.key --allow <RIGHT_MAC_LAN_IP>
 ```
 
