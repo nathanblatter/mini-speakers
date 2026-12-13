@@ -1,29 +1,40 @@
 # mini-speakers
 
-Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVRCP 1.6 Audio Sink speaker** — with **SIP still enabled**, **zero binary patching**, hardware volume sync from your iPhone/Switch/laptop, and optional **~38 ms ultra-low-latency dual-Mac true L/R stereo** over LAN UDP.
+Turn one or two Mac minis (or any Macs) into a **Bluetooth A2DP Audio Sink speaker** — with **SIP still enabled**, **zero binary patching**, volume sync from your iPhone or Switch, and optional **dual-Mac L/R stereo** over LAN UDP with a **38 ms default output-buffer target**.
+
+It does need `sudo`, an undocumented debug preference, a restart of the system Bluetooth daemon and private-API method swizzling. It has been verified on one macOS version (27.0.1), and a macOS update can break it.
+
+## Status and Limits
+
+- **Work in progress.** There are no automated tests yet.
+- **Latency is unmeasured.** 38 ms is a default target for the output buffer (software buffer plus the hardware latency CoreAudio reports), not a measurement. AAC sessions start at 80 ms and consoles at 56 ms. End-to-end latency (source to sound) and the offset between the two speakers have not been measured yet.
+- **Used so far with an iPhone and a Nintendo Switch / Switch 2.** Other sources are untested.
+- **Enabling it disables that Mac's own Bluetooth audio output** (to AirPods, headphones, etc.) for as long as it is enabled.
 
 ## Features
 
-- **Real Bluetooth Speaker on macOS (SIP intact):** Works with iPhone, iPad, Nintendo Switch / Switch 2, Mac, Android, etc. Advertises as a standard Bluetooth Loudspeaker (`0x240414`) with **A2DP 1.3 Sink (`0x110B`)** and **AVRCP 1.6 Target (`0x110C`)**.
-- **SBC + AAC-LC (LATM) Decoding & Console Gaming Mode (Nintendo Switch / Switch 2 + PS5):**
+- **Real Bluetooth Speaker on macOS (SIP intact):** Used so far with an iPhone and a Nintendo Switch / Switch 2; other sources (iPad, Mac, Android, etc.) are untested. Advertises as a standard Bluetooth Loudspeaker (`0x240414`) with **A2DP 1.3 Sink (`0x110B`)** and **AVRCP 1.6 Target (`0x110C`)** records, and implements the subset needed for streaming, volume and now-playing.
+- **SBC + AAC-LC (LATM) Decoding & Console Gaming Mode (Nintendo Switch / Switch 2):**
   - Real-time FFmpeg decoding with `SOCK_STREAM` RTP de-coalescing.
-  - Automatically detects Nintendo Switch / Switch 2, PlayStation / PS5, and popular PS5 USB Bluetooth audio transmitters (`Creative BT-W*`, `Avantree`, `UGREEN`, `HomeSpot`, `GuliKit`, `Skull`, `FiiO`, `Sennheiser BTD`, or custom `--gaming-match <name>`) on L2CAP connect to negotiate **SBC** (eliminating AAC encoder/framing lag while keeping full **AAC-LC** for iPhone/iPad), auto-selects `Gaming` EQ, disables unanswered AVRCP media polling, and **auto-heals stale Just Works pairing rejections** (`Code=11`) so consoles/dongles reconnect cleanly without manual unpairing.
-- **Adaptive Jitter Buffer & Predictive Packet Loss Concealment (PLC):**
-  - Continuously tracks live Bluetooth RF burst gaps (e.g. Joy-Con 2.4 GHz sharing) and smoothly adjusts sync latency in real time across both Mac minis (`AVDTP_DELAYREPORT` + instant click-free buffer snap).
-  - Pitch-matched autocorrelation PLC synthesizes smooth decaying tails during transient RF drops with fast ~14 ms resume instead of audible silence gaps.
-- **Hardware Volume Sync & Media Controls (AVRCP 1.6 Target + Controller):**
-  - Bidirectional volume sync with your iPhone/Switch hardware volume buttons.
+  - Detects a Nintendo Switch / Switch 2 by device name on connect and offers it **SBC** only (other sources keep **AAC-LC**), auto-selects `Gaming` EQ, skips AVRCP media polling, and **removes a stale pairing record after a Just Works pairing rejection** (`Code=11`) so the console's retry can pair without manual unpairing.
+  - The name list also contains PlayStation / PS5 and USB Bluetooth audio transmitter names (`Creative BT-W*`, `Avantree`, `UGREEN`, `HomeSpot`, `GuliKit`, `Skull`, `FiiO`, `Sennheiser BTD`, or custom `--gaming-match <name>`). That is an untested name-match list: none of those devices has been tried, and any device whose name contains one of the substrings gets the same treatment, including the pairing-record removal.
+- **Adaptive Jitter Buffer & Underrun Concealment:**
+  - For SBC sessions, tracks the longest gap between Bluetooth media reads in 4-second windows and raises or lowers the latency target on both Macs (28–88 ms; 44–88 ms for consoles), sending `AVDTP_DELAYREPORT` when the source negotiated delay reporting. A retarget fades instead of clicking; raising the target costs a brief gap while the buffer refills.
+  - On a local buffer underrun, a pitch-matched (autocorrelation) repeat of the most recent audio with a ~12 ms decay covers up to 30 ms, and playback resumes once 14 ms is buffered. This covers local underruns only: lost LAN packets become silence on the second Mac.
+- **Volume Sync & Media Controls (AVRCP 1.6 Target + Controller records):**
+  - Your iPhone's volume buttons set the speaker's playback gain (AVRCP absolute volume). Changes made in the Web UI or menu bar are reported back only if the source subscribed to volume notifications. Volume behaviour with the Switch has not been verified.
   - Reads live **Now Playing** track metadata (title, artist, album, progress) from your phone and sends **Play / Pause / Next / Previous** commands back over Bluetooth.
 - **Built-in Live Audio Monitor Web UI (`http://127.0.0.1:8787`) & Native macOS Menu Bar App (`mini_speakers_bar`):**
-  - Zero-dependency embedded dashboard with a real-time **24-band FFT spectrum analyzer**, **oscilloscope waveform**, **L/R VU & peak dBFS meters**, connected device name, live bitrate/PLL/buffer telemetry, **live encrypted Left-speaker heartbeat (online status, LAN RTT, underruns, packet drops)**, Now Playing + media transport buttons, live EQ preset switcher (*Mini Boost / Gaming / Warm / Bass Cut / Voice / Flat*), volume slider, and latency target toggle (*25 ms Gaming / 38 ms Music / 55 ms Safe*).
+  - Zero-dependency embedded dashboard with a real-time **24-band FFT spectrum analyzer**, **oscilloscope waveform**, **L/R VU & peak dBFS meters**, connected device name, live bitrate/PLL/buffer telemetry, **live Left-speaker heartbeat (online status, LAN RTT, underruns, packet drops; encrypted when a key file is set)**, Now Playing + media transport buttons, live EQ preset switcher (*Mini Boost / Gaming / Warm / Bass Cut / Voice / Flat*), volume slider, and latency target toggle (*25 ms Gaming / 38 ms Switch / 80 ms Smooth AAC*; these are buffer targets, and AAC keeps a 38 ms minimum software buffer, so 25 ms is only reachable with SBC).
   - Native macOS menu bar companions (`./mini_speakers_bar` on the Right Mac, `./left_speaker_bar` on the Left Mac) plus a live terminal CLI (`./speaker-info`, `--watch`, `--json`) and Left-speaker localhost dashboard (`http://127.0.0.1:8788`).
-- **Dual-Mac Ultra-Low-Latency Stereo Pair (~8.7 ms CoreAudio HW latency):**
-  - Right channel plays locally via CoreAudio (`AudioUnit`, 128-frame I/O buffer, `NSActivityLatencyCritical` P-core pinning, `IOPMAssertion` anti-sleep).
-  - Left channel streams over LAN UDP (`:4960`, `NET_SERVICE_TYPE_VO` + DSCP EF) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac with bidirectional encrypted heartbeat telemetry.
-  - Optional built-in **AES-256-CTR + HMAC-SHA256** authenticated encryption with anti-replay protection and `--allow <ip>` source-IP filtering via macOS's hardware-accelerated `CommonCrypto` (zero external dependencies, ~2 µs/packet).
-  - Both Macs measure their own CoreAudio hardware latency (`device + stream + safety + I/O buffer`) and run a lock-free SPSC ring buffer with an adaptive buffer-fill PI PLL to stay phase-locked to the Bluetooth source clock with zero drift.
+- **Dual-Mac Stereo Pair (38 ms default output-buffer target):**
+  - Right channel plays locally via CoreAudio (`AudioUnit`, 128-frame I/O buffer requested, `NSActivityLatencyCritical` activity, `IOPMAssertion` anti-sleep).
+  - Left channel streams over LAN UDP (`:4960`, `NET_SERVICE_TYPE_VO` + DSCP EF) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac, with a ping/pong heartbeat for telemetry.
+  - Optional built-in **AES-256-CTR + HMAC-SHA256** authenticated encryption with anti-replay protection for audio and control packets and `--allow <ip>` source-IP filtering, using macOS's `CommonCrypto` (zero external dependencies; the per-packet cost has not been benchmarked).
+  - The target is each Mac's software buffer plus the hardware latency CoreAudio reports for it (`device + stream + safety + I/O buffer`). Non-console SBC sessions use the `--latency-ms` default of 38 ms; AAC sessions start at 80 ms and consoles at 56 ms. End-to-end latency and inter-speaker offset have not been measured yet.
+  - Both Macs run a lock-free SPSC ring buffer with a PI loop on buffer fill: each Mac trims its playback rate by up to 0.2 percent to hold its buffer level. There is no shared clock, and LAN transit time is not compensated.
 - **Single-Mac Mode:** Run `./bt_a2dp_sink` without `--peer` to use a single Mac as a stereo Bluetooth speaker immediately.
-- **Zero-Latency Mac Mini Speaker DSP Engine (`Mini Boost` / `Gaming` / `Warm` / `Bass Cut` / `Voice` / `Flat`):**
+- **Mac Mini Speaker DSP Engine, No Added Buffering (`Mini Boost` / `Gaming` / `Warm` / `Bass Cut` / `Voice` / `Flat`):**
   - 4-band biquad EQ tuned for Mac mini speakers, **psychoacoustic virtual sub-bass** (38–115 Hz → 120–260 Hz missing-fundamental harmonics), **Mid/Side stereo widening** above 300 Hz, and a stereo-linked dynamic compressor + soft peak limiter. Auto-selects `Gaming` EQ for Switch and `Mini Boost` for phones; toggleable live or disabled with `--no-eq`.
 - **Optional Snapcast Fallback (`--snapcast`):** Also supports streaming PCM to Snapcast TCP (`:4953` / `:4954`) or a FIFO (`--fifo`).
 
@@ -32,17 +43,18 @@ Turn one or two Mac minis (or any Macs) into a **native Bluetooth A2DP 1.3 + AVR
 macOS normally blocks user-space apps from acting as a Bluetooth A2DP Sink for two reasons:
 
 1. **`bluetoothd` claims L2CAP PSM 25 (`0x0019`) and PSM 23 (`0x0017`) at boot** for macOS's built-in A2DP Source and AVRCP services.
-   - `bluetoothd`'s `PlatformConfig::isServiceSupported` reads `a2dp.ServiceSettings` and `avrcp.ServiceSettings` from `com.apple.MobileBluetooth.debug` preferences without requiring an internal Apple build or disabling SIP.
-   - `./enable-bt-sink.sh` sets both keys to `false` and restarts `bluetoothd`, freeing PSM `0x0019` (AVDTP) and PSM `0x0017` (AVCTP) for user-space SDP + L2CAP registration.
+   - As far as the author could determine by reverse engineering (Apple does not document this), `bluetoothd`'s `PlatformConfig::isServiceSupported` reads `a2dp.ServiceSettings` and `avrcp.ServiceSettings` from `com.apple.MobileBluetooth.debug` preferences without requiring an internal Apple build or disabling SIP.
+   - `./enable-bt-sink.sh` sets both keys to `false` (with `sudo`) and restarts `bluetoothd`, freeing PSM `0x0019` (AVDTP) and PSM `0x0017` (AVCTP) for user-space SDP + L2CAP registration.
 2. **Legacy `IOBluetoothL2CAPChannel` incoming notifications don't fire on modern macOS.**
    - Modern macOS routes Classic L2CAP channels through a `CoreBluetooth` (`CBClassicManager`) shim where incoming channels arrive as XPC message `0x1b` containing `kCBMsgArgSocket` (a raw POSIX `AF_UNIX` `SOCK_STREAM` file descriptor).
-   - `bt_a2dp_sink` swizzles `CBClassicManager -handleMsg:args:` inside its own process to take direct ownership of incoming PSM `0x0019` and `0x0017` sockets, then runs a full AVDTP 1.3 + AVRCP 1.6 state machine over them.
+   - `bt_a2dp_sink` swizzles `CBClassicManager -handleMsg:args:` inside its own process to take direct ownership of incoming PSM `0x0019` and `0x0017` sockets, then handles AVDTP and AVRCP over them itself: it advertises A2DP 1.3 / AVRCP 1.6 and implements the subset needed for streaming, volume and now-playing.
+   - It swizzles a second private method, `IOBluetoothCoreBluetoothCoordinator -pairingAgent:peerDidFailToCompletePairing:error:`, for the pairing recovery above, and makes a few other private IOBluetooth calls (device class, discoverable state, removing a pairing record).
 
 > **Note:** While `enable-bt-sink.sh` is active, that Mac's built-in Bluetooth A2DP *output* (connecting AirPods/headphones *from* that Mac) is disabled because `bluetoothd`'s A2DP Source is turned off. Run `./disable-bt-sink.sh` anytime to restore default macOS Bluetooth behavior in 2 seconds.
 
 ## Requirements
 
-- macOS (Apple Silicon / modern macOS with `CoreBluetooth` + `IOBluetooth`)
+- macOS (Apple Silicon / modern macOS with `CoreBluetooth` + `IOBluetooth`; verified on macOS 27.0.1 only)
 - Xcode Command Line Tools (`xcode-select --install`)
 - FFmpeg libraries via Homebrew (only needed on the primary Bluetooth sink Mac; the second Mac running `bt_udp_rx` needs **zero** external dependencies):
 
@@ -62,7 +74,7 @@ This builds `bt_a2dp_sink`, `bt_udp_rx`, `mini_speakers_bar`, and `left_speaker_
 
 ## Quick Start
 
-### 1. Free Bluetooth PSM 25 & 23 (one-time, persists across reboots)
+### 1. Free Bluetooth PSM 25 & 23 (one-time, needs `sudo`, persists across reboots)
 
 On the Mac that will accept Bluetooth connections:
 
@@ -76,9 +88,9 @@ On the Mac that will accept Bluetooth connections:
 ./bt_a2dp_sink
 ```
 
-Open Bluetooth settings on your iPhone, Nintendo Switch, or laptop and connect to your Mac.
+Open Bluetooth settings on your iPhone or Nintendo Switch and connect to your Mac.
 
-### 2b. Dual-Mac Synced Stereo Pair (Recommended)
+### 2b. Dual-Mac Stereo Pair
 
 **(Optional, recommended on shared networks) Generate a shared encryption key** and copy it securely (`chmod 600`) to both Macs:
 
@@ -88,7 +100,7 @@ chmod 600 ~/.bt-mini-speakers.key
 scp ~/.bt-mini-speakers.key <LEFT_MAC>:~/.bt-mini-speakers.key
 ```
 
-**On the Left Mac** (copy `direct_audio.h` + `bt_udp_rx.c` and compile — no Homebrew/FFmpeg needed):
+**On the Left Mac** (copy `direct_audio.h`, `rx_web_ui.h` + `bt_udp_rx.c` and compile — no Homebrew/FFmpeg needed):
 
 ```zsh
 clang -O2 -Wall -Wextra -o bt_udp_rx bt_udp_rx.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework IOKit -lm
@@ -100,6 +112,8 @@ clang -O2 -Wall -Wextra -o bt_udp_rx bt_udp_rx.c -framework AudioToolbox -framew
 ```zsh
 ./bt_a2dp_sink --peer <LEFT_MAC_LAN_IP> --key-file ~/.bt-mini-speakers.key
 ```
+
+Both Macs must be given the same key file, or neither: a receiver started without `--key-file` drops every encrypted packet and stays silent, and a receiver with one rejects unencrypted audio. To run without encryption, leave `--key-file` off both commands.
 
 You can also configure these via environment variables (`BT_UDP_PEER`, `BT_UDP_KEY_FILE`, `BT_UDP_ALLOW_IP`).
 
@@ -116,11 +130,11 @@ You can also configure these via environment variables (`BT_UDP_PEER`, `BT_UDP_K
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--peer <host>[:port]` | *(none)* | Stream Left channel via UDP to a second Mac running `bt_udp_rx` (default port `4960`). Also reads `BT_UDP_PEER`. |
-| `--key-file <path>` | *(none)* | Encrypt & authenticate UDP packets with AES-256-CTR + HMAC-SHA256 using a shared 32-byte (or 64-hex-char) key file. Also reads `BT_UDP_KEY_FILE`. |
-| `--latency-ms <ms>` | `38` | Target total acoustic latency in ms (software jitter buffer + measured CoreAudio hardware latency). Try `25`–`30` for Switch gaming on wired Ethernet. |
+| `--key-file <path>` | *(none)* | Encrypt & authenticate UDP packets with AES-256-CTR + HMAC-SHA256 using a shared 32-byte (or 64-hex-char) key file. The receiver must be given the same file. Also reads `BT_UDP_KEY_FILE`. |
+| `--latency-ms <ms>` | `38` | Default output-buffer target in ms (software jitter buffer + the hardware latency CoreAudio reports); not a measured end-to-end latency. Applies to SBC sessions from non-console sources (minimum `28`); AAC sessions start at `80` and consoles at `56` whatever this is set to. |
 | `--no-eq` | off | Disable the 4-band Mac mini speaker biquad EQ & soft limiter. |
 | `--no-stereo-split` | off | Send summed mono to both Macs instead of true Left/Right stereo. |
-| `--sbc-only` | off | Advertise SBC only (disables AAC-LC; can slightly reduce source encoding latency on some devices). |
+| `--sbc-only` | off | Advertise SBC only (disables AAC-LC; the effect on latency has not been measured). |
 | `--gaming-match <str>` | *(built-in list)* | Add an extra case-insensitive device-name substring to trigger console gaming mode (SBC + Gaming EQ + adaptive jitter). May be repeated. |
 | `--name <name>` | `Mac mini Speakers` | SDP Bluetooth service name. |
 | `--no-discoverable` | off | Do not automatically turn Bluetooth discoverable mode on. |
@@ -135,9 +149,9 @@ You can also configure these via environment variables (`BT_UDP_PEER`, `BT_UDP_K
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--port <port>` | `4960` | UDP listen port for incoming Left-channel PCM packets. |
-| `--key-file <path>` | *(none)* | Require AES-256-CTR + HMAC-SHA256 authenticated packets (rejects unencrypted, tampered, or replayed packets). Also reads `BT_UDP_KEY_FILE`. |
+| `--key-file <path>` | *(none)* | Require AES-256-CTR + HMAC-SHA256 authenticated packets (rejects unencrypted, tampered, or replayed audio packets). Also reads `BT_UDP_KEY_FILE`. |
 | `--allow <ip>` | *(any)* | Only accept UDP packets from this IPv4 address. Also reads `BT_UDP_ALLOW_IP`. |
-| `--latency-ms <ms>` | `38` | Initial target acoustic latency (automatically synced from the sender's stream header). |
+| `--latency-ms <ms>` | `38` | Initial output-buffer target (replaced by the sender's target, which is carried in every packet header). |
 | `--web-port <port>` | `8788` | Port for the Left-speaker localhost status API & live dashboard (`http://127.0.0.1:8788`). |
 | `--no-web` | off | Disable the Left-speaker status HTTP server. |
 
