@@ -7,9 +7,27 @@ It does need `sudo`, an undocumented debug preference, a restart of the system B
 ## Status and Limits
 
 - **Work in progress.** There are no automated tests yet.
-- **Latency is unmeasured.** 38 ms is a default target for the output buffer (software buffer plus the hardware latency CoreAudio reports), not a measurement. AAC sessions start at 80 ms and consoles at 56 ms. End-to-end latency (source to sound) and the offset between the two speakers have not been measured yet.
+- **Latency, measured once.** 38 ms is a default target for the output buffer (software buffer plus the hardware latency CoreAudio reports), not an end-to-end latency. AAC sessions start at 80 ms and consoles at 56 ms. From a Mac source over AAC, end-to-end latency measured about 166 ms and the two speakers were 0.22 ms apart (see [Measured latency](#measured-latency)). SBC sources, including consoles, have not been measured yet.
 - **Used so far with an iPhone and a Nintendo Switch / Switch 2.** Other sources are untested.
 - **Enabling it disables that Mac's own Bluetooth audio output** (to AirPods, headphones, etc.) for as long as it is enabled.
+
+## Measured latency
+
+Measured on 2026-12-13 on the running system, digitally and without a microphone. A MacBook Pro sent 20 clicks per pass over Bluetooth (AAC-LC, 48 kHz). The status endpoints of both daemons (`:8787` and `:8788`) were polled about 1,000 times a second, and the three machines' clocks were aligned with a UDP exchange over the LAN (minimum round trip 0.45–0.83 ms). All figures are medians.
+
+| | Default AAC target (80 ms) | Lowest AAC setting (38 ms asked, 46.7 applied) |
+|---|---|---|
+| Source to decoded audio on the Bluetooth-facing Mac | 73.6 ms | 70.0 ms |
+| LAN hop to the second Mac (encrypted) | 0.53 ms | 0.53 ms |
+| Buffer fill, right / left | 90.2 / 89.2 ms (target 71.3) | 62.3 / 62.7 ms (target 38.0) |
+| Source to CoreAudio handoff, right | 157.6 ms | 132.8 ms |
+| Total with the reported 8.73 ms of hardware latency, right / left | 166.4 / 166.0 ms | 141.5 / 144.6 ms |
+| Left speaker minus right speaker | +0.22 ms (SD 0.83) | +1.68 ms |
+
+- Roughly 74 ms passes before decoded audio exists on the sink: the source's encoder, the Bluetooth link and the decode. macOS itself reports 148.67 ms of output latency for this link.
+- The buffers sat above their targets, by about 19 ms in the default pass and 24 ms at the lowest setting. The cause is not known yet. At the lowest setting there were two underruns, and the offset between the speakers spiked to 18.6 ms during them.
+- The handoff time is the click's arrival plus the buffer fill each daemon reported. The last 8.73 ms is the hardware latency CoreAudio reports, which only a microphone can check.
+- One source and one codec. An iPhone, and a console over SBC, have not been measured.
 
 ## Features
 
@@ -31,7 +49,7 @@ It does need `sudo`, an undocumented debug preference, a restart of the system B
   - Right channel plays locally via CoreAudio (`AudioUnit`, 128-frame I/O buffer requested, `NSActivityLatencyCritical` activity, `IOPMAssertion` anti-sleep).
   - Left channel streams over LAN UDP (`:4960`, `NET_SERVICE_TYPE_VO` + DSCP EF) to a lightweight companion CoreAudio receiver (`bt_udp_rx`) on a second Mac, with a ping/pong heartbeat for telemetry.
   - Optional built-in **AES-256-CTR + HMAC-SHA256** authenticated encryption with anti-replay protection for audio and control packets and `--allow <ip>` source-IP filtering, using macOS's `CommonCrypto` (zero external dependencies; the per-packet cost has not been benchmarked).
-  - The target is each Mac's software buffer plus the hardware latency CoreAudio reports for it (`device + stream + safety + I/O buffer`). Non-console SBC sessions use the `--latency-ms` default of 38 ms; AAC sessions start at 80 ms and consoles at 56 ms. End-to-end latency and inter-speaker offset have not been measured yet.
+  - The target is each Mac's software buffer plus the hardware latency CoreAudio reports for it (`device + stream + safety + I/O buffer`). Non-console SBC sessions use the `--latency-ms` default of 38 ms; AAC sessions start at 80 ms and consoles at 56 ms. It is not an end-to-end latency: see [Measured latency](#measured-latency).
   - Both Macs run a lock-free SPSC ring buffer with a PI loop on buffer fill: each Mac trims its playback rate by up to 0.2 percent to hold its buffer level. There is no shared clock, and LAN transit time is not compensated.
 - **Single-Mac Mode:** Run `./bt_a2dp_sink` without `--peer` to use a single Mac as a stereo Bluetooth speaker immediately.
 - **Mac Mini Speaker DSP Engine, No Added Buffering (`Mini Boost` / `Gaming` / `Warm` / `Bass Cut` / `Voice` / `Flat`):**
